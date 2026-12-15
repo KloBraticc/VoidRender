@@ -19,6 +19,9 @@ typedef struct vr_mesh {
     float* uv;
     int* idx;
     int smooth;
+    int* tmat;
+    char** mats;
+    int nmat;
 } vr_mesh;
 
 typedef struct vr_rpart {
@@ -64,6 +67,8 @@ typedef struct vr_character {
     int has_avatar;
     vr_mesh avatar;
     vr_tex avatar_tex;
+    vr_tex* avatar_mats;
+    int avatar_nmat;
     float height;
     float feet;
     v3 half;

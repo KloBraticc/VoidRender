@@ -1,9 +1,11 @@
 #include "scene.h"
 #include "../include/voidrender.h"
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 const char* vr_get_error_text(void);
+static void free_mats(vr_tex* mats, int n);
 
 static float smoothstepf(float a, float b, float x)
 {
@@ -177,6 +179,7 @@ static void scene_free(vr_scene* s)
     for (i = 0; i < TPL_COUNT; i++) vr_mesh_free(&s->tpl[i]);
     vr_mesh_free(&s->ch.avatar);
     free(s->ch.avatar_tex.px);
+    free_mats(s->ch.avatar_mats, s->ch.avatar_nmat);
     vr_place_free(&s->place);
     free(s);
 }
@@ -321,58 +324,245 @@ VR_API int vr_pointer(vr_scene* s, int kind, float x, float y, int width, int he
     return vr_char_pointer(s, kind, x, y, width, height);
 }
 
-VR_API int vr_load_avatar_obj(vr_scene* s, const char* obj_path_utf8, const char* texture_png_path_utf8)
+static void free_mats(vr_tex* mats, int n)
 {
-    vr_mesh m;
-    vr_tex t;
+    int i;
+    if (!mats) return;
+    for (i = 0; i < n; i++) free(mats[i].px);
+    free(mats);
+}
+
+static int install_avatar(vr_scene* s, vr_mesh* m, vr_tex* mats, int nmat)
+{
     int i;
     v3 mn, mx, c;
     float sc, hgt;
+    mn = v3make(1e30f, 1e30f, 1e30f);
+    mx = v3make(-1e30f, -1e30f, -1e30f);
+    for (i = 0; i < m->nv; i++) {
+        v3 p = m->p[i];
+        mn = v3make(fminf(mn.x, p.x), fminf(mn.y, p.y), fminf(mn.z, p.z));
+        mx = v3make(fmaxf(mx.x, p.x), fmaxf(mx.y, p.y), fmaxf(mx.z, p.z));
+    }
+    hgt = mx.y - mn.y;
+    if (!(hgt > 1e-6f) || hgt > 1e7f) {
+        vr_mesh_free(m);
+        free_mats(mats, nmat);
+        vr_set_error("avatar mesh has no height");
+        return 0;
+    }
+    sc = 5.2f / hgt;
+    c = v3make((mn.x + mx.x) * 0.5f, mn.y, (mn.z + mx.z) * 0.5f);
+    for (i = 0; i < m->nv; i++) {
+        v3 p = v3scale(v3sub(m->p[i], c), sc);
+        p.y -= s->ch.feet;
+        m->p[i] = p;
+    }
+    vr_mesh_free(&s->ch.avatar);
+    free(s->ch.avatar_tex.px);
+    memset(&s->ch.avatar_tex, 0, sizeof(s->ch.avatar_tex));
+    free_mats(s->ch.avatar_mats, s->ch.avatar_nmat);
+    s->ch.avatar = *m;
+    s->ch.avatar_mats = mats;
+    s->ch.avatar_nmat = nmat;
+    s->ch.has_avatar = 1;
+    s->ch.half = v3make(fmaxf(1.0f, (mx.x - mn.x) * sc * 0.5f), 2.6f, fmaxf(0.5f, (mx.z - mn.z) * sc * 0.5f));
+    return 1;
+}
+
+VR_API int vr_load_avatar_obj(vr_scene* s, const char* obj_path_utf8, const char* texture_png_path_utf8)
+{
+    vr_mesh m;
+    vr_tex* mats = NULL;
+    int nmat = 0;
     if (!s) {
         vr_set_error("scene is null");
         return 0;
     }
     memset(&m, 0, sizeof(m));
-    memset(&t, 0, sizeof(t));
     if (!obj_path_utf8) {
         vr_set_error("obj path is null");
         return 0;
     }
     if (!vr_load_obj(obj_path_utf8, &m)) return 0;
     if (texture_png_path_utf8 && *texture_png_path_utf8) {
-        if (!vr_load_png(texture_png_path_utf8, &t)) {
+        mats = (vr_tex*)calloc(1, sizeof(vr_tex));
+        if (!mats || !vr_load_png(texture_png_path_utf8, mats)) {
+            free(mats);
             vr_mesh_free(&m);
             return 0;
         }
+        nmat = 1;
+        free(m.tmat);
+        m.tmat = NULL;
     }
-    mn = v3make(1e30f, 1e30f, 1e30f);
-    mx = v3make(-1e30f, -1e30f, -1e30f);
-    for (i = 0; i < m.nv; i++) {
-        v3 p = m.p[i];
-        mn = v3make(fminf(mn.x, p.x), fminf(mn.y, p.y), fminf(mn.z, p.z));
-        mx = v3make(fmaxf(mx.x, p.x), fmaxf(mx.y, p.y), fmaxf(mx.z, p.z));
+    return install_avatar(s, &m, mats, nmat);
+}
+
+typedef struct mtl_entry {
+    char name[128];
+    float kd[3];
+    char map[512];
+} mtl_entry;
+
+static int parse_mtl(const char* path, mtl_entry** out)
+{
+    size_t size = 0;
+    char* text = (char*)vr_read_file(path, &size);
+    char* line;
+    mtl_entry* list = NULL;
+    int n = 0;
+    *out = NULL;
+    if (!text) return -1;
+    line = text;
+    while (line && *line) {
+        char* next = strchr(line, '\n');
+        char* p = line;
+        size_t len;
+        if (next) *next++ = 0;
+        while (*p == ' ' || *p == '\t') p++;
+        len = strcspn(p, "\r");
+        p[len] = 0;
+        if (!strncmp(p, "newmtl", 6) && (p[6] == ' ' || p[6] == '\t')) {
+            mtl_entry* grown = (mtl_entry*)vr_realloc_array(list, (size_t)n + 1, sizeof(mtl_entry));
+            char* name = p + 7;
+            if (!grown) break;
+            list = grown;
+            memset(&list[n], 0, sizeof(mtl_entry));
+            while (*name == ' ' || *name == '\t') name++;
+            strncpy(list[n].name, name, sizeof(list[n].name) - 1);
+            list[n].name[strcspn(list[n].name, " \t")] = 0;
+            list[n].kd[0] = list[n].kd[1] = list[n].kd[2] = 0.8f;
+            n++;
+        } else if (n > 0 && p[0] == 'K' && p[1] == 'd' && (p[2] == ' ' || p[2] == '\t')) {
+            char* e;
+            list[n - 1].kd[0] = strtof(p + 3, &e);
+            list[n - 1].kd[1] = strtof(e, &e);
+            list[n - 1].kd[2] = strtof(e, &e);
+        } else if (n > 0 && !strncmp(p, "map_Kd", 6) && (p[6] == ' ' || p[6] == '\t')) {
+            char* file = p + 7;
+            while (*file == ' ' || *file == '\t') file++;
+            strncpy(list[n - 1].map, file, sizeof(list[n - 1].map) - 1);
+        }
+        line = next;
     }
-    hgt = mx.y - mn.y;
-    if (!(hgt > 1e-6f) || hgt > 1e7f) {
-        vr_mesh_free(&m);
-        free(t.px);
-        vr_set_error("avatar mesh has no height");
+    free(text);
+    *out = list;
+    return n;
+}
+
+static unsigned char clamp_byte(float v)
+{
+    if (!(v > 0)) return 0;
+    if (v >= 255.0f) return 255;
+    return (unsigned char)(v + 0.5f);
+}
+
+static int bake_material(const vr_tex* src, const float kd[3], vr_tex* dst)
+{
+    size_t i, count = src && src->px ? (size_t)src->w * (size_t)src->h : 1;
+    float kr = kd[0] * 255.0f, kg = kd[1] * 255.0f, kb = kd[2] * 255.0f;
+    dst->px = (uint32_t*)malloc(count * sizeof(uint32_t));
+    if (!dst->px) return 0;
+    dst->w = src && src->px ? src->w : 1;
+    dst->h = src && src->px ? src->h : 1;
+    for (i = 0; i < count; i++) {
+        uint32_t p = src && src->px ? src->px[i] : 0;
+        float a = (float)(p >> 24) * (1.0f / 255.0f), ia = 1.0f - a;
+        unsigned r = clamp_byte((float)((p >> 16) & 255) * a + kr * ia);
+        unsigned g = clamp_byte((float)((p >> 8) & 255) * a + kg * ia);
+        unsigned b = clamp_byte((float)(p & 255) * a + kb * ia);
+        dst->px[i] = 0xff000000u | (r << 16) | (g << 8) | b;
+    }
+    return 1;
+}
+
+VR_API int vr_load_avatar_mtl(vr_scene* s, const char* obj_path_utf8, const char* mtl_path_utf8)
+{
+    vr_mesh m;
+    mtl_entry* entries = NULL;
+    vr_tex* mats;
+    vr_tex* loaded;
+    char dir[1024];
+    int nentries, i, j = 0, nmat;
+    size_t dirlen = 0;
+    if (!s) {
+        vr_set_error("scene is null");
         return 0;
     }
-    sc = 5.2f / hgt;
-    c = v3make((mn.x + mx.x) * 0.5f, mn.y, (mn.z + mx.z) * 0.5f);
-    for (i = 0; i < m.nv; i++) {
-        v3 p = v3scale(v3sub(m.p[i], c), sc);
-        p.y -= s->ch.feet;
-        m.p[i] = p;
+    if (!obj_path_utf8 || !mtl_path_utf8) {
+        vr_set_error("avatar path is null");
+        return 0;
     }
-    vr_mesh_free(&s->ch.avatar);
-    free(s->ch.avatar_tex.px);
-    s->ch.avatar = m;
-    s->ch.avatar_tex = t;
-    s->ch.has_avatar = 1;
-    s->ch.half = v3make(fmaxf(1.0f, (mx.x - mn.x) * sc * 0.5f), 2.6f, fmaxf(0.5f, (mx.z - mn.z) * sc * 0.5f));
-    return 1;
+    memset(&m, 0, sizeof(m));
+    if (!vr_load_obj(obj_path_utf8, &m)) return 0;
+    nentries = parse_mtl(mtl_path_utf8, &entries);
+    if (nentries < 0) {
+        vr_mesh_free(&m);
+        vr_set_error("could not read avatar MTL file");
+        return 0;
+    }
+    for (i = 0; mtl_path_utf8[i]; i++)
+        if (mtl_path_utf8[i] == '/' || mtl_path_utf8[i] == '\\') dirlen = (size_t)i + 1;
+    if (dirlen >= sizeof(dir)) dirlen = 0;
+    memcpy(dir, mtl_path_utf8, dirlen);
+    dir[dirlen] = 0;
+    nmat = m.nmat > 0 ? m.nmat : 1;
+    mats = (vr_tex*)calloc((size_t)nmat, sizeof(vr_tex));
+    loaded = (vr_tex*)calloc((size_t)(nentries > 0 ? nentries : 1), sizeof(vr_tex));
+    if (!mats || !loaded) {
+        free(mats);
+        free(loaded);
+        free(entries);
+        vr_mesh_free(&m);
+        vr_set_error("out of memory while reading avatar MTL");
+        return 0;
+    }
+    for (j = 0; j < nentries; j++) {
+        char full[1600];
+        int k, dup = -1;
+        if (!entries[j].map[0]) continue;
+        for (k = 0; k < j; k++)
+            if (!strcmp(entries[k].map, entries[j].map) && loaded[k].px) dup = k;
+        if (dup >= 0) {
+            loaded[j] = loaded[dup];
+            continue;
+        }
+        if (entries[j].map[0] == '/' || strchr(entries[j].map, ':')) snprintf(full, sizeof(full), "%s", entries[j].map);
+        else snprintf(full, sizeof(full), "%s%s", dir, entries[j].map);
+        if (!vr_load_png(full, &loaded[j])) memset(&loaded[j], 0, sizeof(vr_tex));
+    }
+    for (i = 0; i < nmat; i++) {
+        const mtl_entry* e = NULL;
+        static const float grey[3] = { 0.8f, 0.8f, 0.8f };
+        int k;
+        if (m.nmat > 0)
+            for (k = 0; k < nentries; k++)
+                if (!strcmp(entries[k].name, m.mats[i])) {
+                    e = &entries[k];
+                    j = k;
+                    break;
+                }
+        if (!bake_material(e ? &loaded[j] : NULL, e ? e->kd : grey, &mats[i])) {
+            free_mats(mats, nmat);
+            mats = NULL;
+            break;
+        }
+    }
+    for (j = 0; j < nentries; j++) {
+        int k, shared = 0;
+        for (k = 0; k < j; k++)
+            if (loaded[k].px == loaded[j].px) shared = 1;
+        if (!shared) free(loaded[j].px);
+    }
+    free(loaded);
+    free(entries);
+    if (!mats) {
+        vr_mesh_free(&m);
+        vr_set_error("out of memory while baking avatar materials");
+        return 0;
+    }
+    return install_avatar(s, &m, mats, nmat);
 }
 
 VR_API const char* vr_last_error(void)

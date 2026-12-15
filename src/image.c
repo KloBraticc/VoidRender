@@ -251,7 +251,11 @@ int vr_load_png(const char* path, vr_tex* t)
                 pal[i * 4] = body[i * 3];
                 pal[i * 4 + 1] = body[i * 3 + 1];
                 pal[i * 4 + 2] = body[i * 3 + 2];
+                pal[i * 4 + 3] = 255;
             }
+        } else if (!memcmp(type, "tRNS", 4)) {
+            uint32_t i;
+            for (i = 0; i < len && i < 256; i++) pal[i * 4 + 3] = body[i];
         } else if (!memcmp(type, "IDAT", 4)) {
             unsigned char* ni = (unsigned char*)realloc(idat, idat_len + len + 1);
             if (!ni) {
@@ -326,12 +330,12 @@ int vr_load_png(const char* path, vr_tex* t)
     for (y = 0; y < h; y++) {
         const unsigned char* row = raw + y * (stride + 1) + 1;
         for (x = 0; x < w; x++) {
-            unsigned r, g, b;
+            unsigned r, g, b, a = 255;
             if (depth < 8) {
                 size_t bit = x * (size_t)depth;
                 unsigned v = (row[bit >> 3] >> (8 - depth - (bit & 7))) & ((1u << depth) - 1u);
                 if (ctype == 3) {
-                    r = pal[v * 4]; g = pal[v * 4 + 1]; b = pal[v * 4 + 2];
+                    r = pal[v * 4]; g = pal[v * 4 + 1]; b = pal[v * 4 + 2]; a = pal[v * 4 + 3];
                 } else {
                     r = g = b = v * 255u / ((1u << depth) - 1u);
                 }
@@ -339,12 +343,14 @@ int vr_load_png(const char* path, vr_tex* t)
                 size_t step = depth == 16 ? 2 : 1;
                 const unsigned char* p = row + x * (size_t)channels * step;
                 switch (ctype) {
-                case 0: case 4: r = g = b = p[0]; break;
-                case 3: r = pal[p[0] * 4]; g = pal[p[0] * 4 + 1]; b = pal[p[0] * 4 + 2]; break;
+                case 0: r = g = b = p[0]; break;
+                case 4: r = g = b = p[0]; a = p[step]; break;
+                case 3: r = pal[p[0] * 4]; g = pal[p[0] * 4 + 1]; b = pal[p[0] * 4 + 2]; a = pal[p[0] * 4 + 3]; break;
+                case 6: r = p[0]; g = p[step]; b = p[2 * step]; a = p[3 * step]; break;
                 default: r = p[0]; g = p[step]; b = p[2 * step]; break;
                 }
             }
-            t->px[y * w + x] = 0xff000000u | (r << 16) | (g << 8) | b;
+            t->px[y * w + x] = (a << 24) | (r << 16) | (g << 8) | b;
         }
     }
     ok = 1;
@@ -396,7 +402,7 @@ int vr_load_obj(const char* path, vr_mesh* m)
     int nkeys = 0, keycap = 0;
     int* table = NULL;
     int tcap = 0;
-    int capv = 0, capi = 0, ok = 0;
+    int capv = 0, capi = 0, ok = 0, cur = -1;
     memset(m, 0, sizeof(*m));
     if (!text) {
         vr_set_error("could not read avatar OBJ file");
@@ -450,6 +456,25 @@ int vr_load_obj(const char* path, vr_mesh* m)
             tc[nt * 2] = u;
             tc[nt * 2 + 1] = v;
             nt++;
+        } else if (!strncmp(p, "usemtl", 6) && (p[6] == ' ' || p[6] == '\t')) {
+            const char* n = skip_ws(p + 6);
+            size_t len = strcspn(n, " \t\r");
+            int j;
+            cur = -1;
+            for (j = 0; j < m->nmat; j++)
+                if (strlen(m->mats[j]) == len && !strncmp(m->mats[j], n, len)) cur = j;
+            if (cur < 0) {
+                char** nm = (char**)vr_realloc_array(m->mats, (size_t)m->nmat + 1, sizeof(char*));
+                char* copy;
+                if (!nm) goto fail;
+                m->mats = nm;
+                copy = (char*)malloc(len + 1);
+                if (!copy) goto fail;
+                memcpy(copy, n, len);
+                copy[len] = 0;
+                m->mats[m->nmat] = copy;
+                cur = m->nmat++;
+            }
         } else if (p[0] == 'f' && (p[1] == ' ' || p[1] == '\t')) {
             int corner[64], nc = 0, i;
             p += 2;
@@ -543,13 +568,18 @@ int vr_load_obj(const char* path, vr_mesh* m)
                 if (m->ntri * 3 + 3 > capi) {
                     int nci = capi ? capi * 2 : 8192;
                     int* ni2 = (int*)vr_realloc_array(m->idx, (size_t)nci, sizeof(int));
+                    int* nt3;
                     if (!ni2) goto fail;
                     m->idx = ni2;
+                    nt3 = (int*)vr_realloc_array(m->tmat, (size_t)nci / 3 + 1, sizeof(int));
+                    if (!nt3) goto fail;
+                    m->tmat = nt3;
                     capi = nci;
                 }
                 m->idx[m->ntri * 3] = corner[0];
                 m->idx[m->ntri * 3 + 1] = corner[i];
                 m->idx[m->ntri * 3 + 2] = corner[i + 1];
+                m->tmat[m->ntri] = cur < 0 ? 0 : cur;
                 m->ntri++;
             }
         }

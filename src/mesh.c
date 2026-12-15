@@ -9,6 +9,12 @@ void vr_mesh_free(vr_mesh* m)
     free(m->n);
     free(m->uv);
     free(m->idx);
+    free(m->tmat);
+    if (m->mats) {
+        int i;
+        for (i = 0; i < m->nmat; i++) free(m->mats[i]);
+        free(m->mats);
+    }
     memset(m, 0, sizeof(*m));
 }
 

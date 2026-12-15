@@ -400,7 +400,8 @@ static void emit_character(rctx* R)
     vr_char_get_frame(s, &root);
     if (s->ch.has_avatar) {
         const vr_mesh* m = &s->ch.avatar;
-        const vr_tex* tx = s->ch.avatar_tex.px ? &s->ch.avatar_tex : NULL;
+        int textured = s->ch.avatar_mats && s->ch.avatar_nmat > 0;
+        const vr_tex* tx = textured ? &s->ch.avatar_mats[0] : NULL;
         cvert* cv;
         if (!chunk_reserve(ch, m->nv)) return;
         cv = (cvert*)ch->clip;
@@ -422,6 +423,7 @@ static void emit_character(rctx* R)
             v3 a = ch->wpos[id[0]], b = ch->wpos[id[1]], c = ch->wpos[id[2]];
             v3 fn = v3cross(v3sub(b, a), v3sub(c, a));
             if (v3dot(fn, v3sub(a, s->cam.eye)) >= 0) continue;
+            if (textured && m->tmat && m->tmat[i] >= 0 && m->tmat[i] < s->ch.avatar_nmat) tx = &s->ch.avatar_mats[m->tmat[i]];
             emit_tri(R, &ch->op, &cv[id[0]], &cv[id[1]], &cv[id[2]], 5, tx ? TF_TEX : 0, 1.0f, 1.0f, tx);
         }
         return;
