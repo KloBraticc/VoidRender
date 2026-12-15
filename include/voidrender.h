@@ -1,0 +1,32 @@
+#ifndef VOIDRENDER_H
+#define VOIDRENDER_H
+
+#if defined(_WIN32)
+#  if defined(VR_BUILD_DLL)
+#    define VR_API __declspec(dllexport)
+#  else
+#    define VR_API __declspec(dllimport)
+#  endif
+#else
+#  define VR_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct vr_scene vr_scene;
+
+VR_API vr_scene* vr_open(const char* path_utf8);
+VR_API void vr_close(vr_scene* s);
+VR_API void vr_step(vr_scene* s, double dt_seconds);
+VR_API int vr_render(vr_scene* s, unsigned int* bgra, int width, int height, int stride_bytes);
+VR_API int vr_load_avatar_obj(vr_scene* s, const char* obj_path_utf8, const char* texture_png_path_utf8);
+VR_API int vr_pointer(vr_scene* s, int kind, float x, float y, int width, int height);
+VR_API const char* vr_last_error(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

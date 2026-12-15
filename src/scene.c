@@ -1,0 +1,381 @@
+#include "scene.h"
+#include "../include/voidrender.h"
+#include <stdlib.h>
+#include <string.h>
+
+const char* vr_get_error_text(void);
+
+static float smoothstepf(float a, float b, float x)
+{
+    float t = (x - a) / (b - a);
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    return t * t * (3 - 2 * t);
+}
+
+void vr_compute_lighting(vr_scene* s)
+{
+    const vr_lighting* L = &s->place.lighting;
+    float t = L->clock_time, ang, el, sunset, k;
+    v3 dz, dh, nz, nh, zen, hor;
+    t = fmodf(t, 24.0f);
+    if (t < 0) t += 24.0f;
+    ang = (t - 6.0f) / 12.0f * 3.14159265f;
+    el = sinf(ang);
+    s->sun_dir = v3norm(v3make(-cosf(ang), el * 0.88f, el * 0.47f + 0.12f));
+    if (el < -0.05f) s->sun_dir = v3norm(v3make(cosf(ang), -el * 0.88f, 0.3f));
+    s->day = smoothstepf(-0.08f, 0.22f, el);
+    sunset = 1.0f - smoothstepf(0.02f, 0.5f, el);
+    k = 0.55f + 0.15f * (L->brightness < 0 ? 0 : (L->brightness > 6 ? 6 : L->brightness));
+    s->sun_col = v3scale(v3lerp(v3make(1.0f, 0.97f, 0.9f), v3make(1.0f, 0.66f, 0.38f), sunset), k * s->day);
+    if (s->day < 0.05f) s->sun_col = v3make(0.12f, 0.14f, 0.22f);
+    dz = v3make(0.30f, 0.52f, 0.92f);
+    dh = v3make(0.72f, 0.83f, 0.95f);
+    nz = v3make(0.02f, 0.03f, 0.08f);
+    nh = v3make(0.07f, 0.09f, 0.17f);
+    zen = v3lerp(nz, dz, s->day);
+    hor = v3lerp(nh, v3lerp(dh, v3make(0.98f, 0.70f, 0.48f), sunset * 0.85f), s->day);
+    if (L->has_atmo) {
+        float hz = L->atmo_haze / 10.0f;
+        if (hz < 0) hz = 0;
+        if (hz > 1) hz = 1;
+        hor = v3lerp(hor, v3mul(hor, v3add(v3scale(L->atmo_color, 0.6f), v3make(0.4f, 0.4f, 0.4f))), 0.3f + hz * 0.5f);
+    }
+    s->sky_zenith = zen;
+    s->sky_horizon = hor;
+    s->amb_up = v3add(v3add(v3scale(L->ambient, 0.45f), v3scale(L->outdoor_ambient, 0.8f)), v3scale(zen, 0.45f * (s->day > 0.2f ? s->day : 0.2f)));
+    s->amb_down = v3add(v3add(v3scale(L->ambient, 0.45f), v3scale(L->outdoor_ambient, 0.35f)), v3scale(v3make(0.32f, 0.29f, 0.25f), 0.35f * s->day));
+    s->fog_start = 0;
+    s->fog_inv_range = 0;
+    s->fog_k = 0;
+    s->fog_max = 0;
+    s->fog_color = hor;
+    if (L->has_atmo) {
+        float d = L->atmo_density;
+        if (d < 0) d = 0;
+        if (d > 1) d = 1;
+        s->fog_k = d * 0.0022f;
+        s->fog_max = 0.92f;
+        s->fog_color = v3lerp(hor, v3mul(L->atmo_color, v3make(s->day * 0.8f + 0.2f, s->day * 0.8f + 0.2f, s->day * 0.8f + 0.2f)), 0.35f);
+    } else if (L->fog_end < 99999.0f && L->fog_end > L->fog_start) {
+        s->fog_start = L->fog_start;
+        s->fog_inv_range = 1.0f / (L->fog_end - L->fog_start);
+        s->fog_max = 1.0f;
+        s->fog_color = L->fog_color;
+    }
+    s->light_version++;
+}
+
+void vr_update_camera(vr_scene* s)
+{
+    vr_camera* c = &s->cam;
+    vr_place* pl = &s->place;
+    int cp = vr_place_find_child(pl, s->workspace, "CameraPart");
+    s->camera_part = cp;
+    c->fov_deg = 70.0f;
+    if (cp >= 0 && pl->inst[cp].kind == VK_PART) {
+        const cfr* cf = &pl->inst[cp].cf;
+        v3 f = v3scale(cf_col(cf, 2), -1.0f);
+        c->eye = cf->p;
+        c->fwd = v3norm(f);
+        if (fabsf(c->fwd.y) > 0.995f) {
+            c->right = v3norm(cf_col(cf, 0));
+        } else {
+            c->right = v3norm(v3cross(c->fwd, v3make(0, 1, 0)));
+        }
+        c->up = v3cross(c->right, c->fwd);
+        return;
+    }
+    {
+        v3 ctr = v3scale(v3add(s->map_min, s->map_max), 0.5f);
+        v3 ext = v3sub(s->map_max, s->map_min);
+        float r = v3len(ext) * 0.5f;
+        if (!(r > 1.0f) || r > 1e6f) r = 50.0f;
+        c->eye = v3add(ctr, v3scale(v3norm(v3make(1.0f, 0.55f, 1.0f)), r * 1.15f));
+        c->fwd = v3norm(v3sub(ctr, c->eye));
+        c->right = v3norm(v3cross(c->fwd, v3make(0, 1, 0)));
+        c->up = v3cross(c->right, c->fwd);
+    }
+}
+
+int vr_project(const vr_scene* s, v3 p, int w, int h, float* sx, float* sy, float* depth)
+{
+    const vr_camera* c = &s->cam;
+    v3 d = v3sub(p, c->eye);
+    float zv = v3dot(d, c->fwd), f;
+    if (zv < 0.05f || h <= 0) return 0;
+    f = (float)h * 0.5f / tanf(c->fov_deg * 0.5f * 3.14159265f / 180.0f);
+    *sx = (float)w * 0.5f + v3dot(d, c->right) * f / zv;
+    *sy = (float)h * 0.5f - v3dot(d, c->up) * f / zv;
+    *depth = zv;
+    return 1;
+}
+
+v3 vr_screen_ray(const vr_scene* s, float x, float y, int w, int h)
+{
+    const vr_camera* c = &s->cam;
+    float f = (float)h * 0.5f / tanf(c->fov_deg * 0.5f * 3.14159265f / 180.0f);
+    float nx = (x - (float)w * 0.5f) / f, ny = -(y - (float)h * 0.5f) / f;
+    return v3norm(v3add(c->fwd, v3add(v3scale(c->right, nx), v3scale(c->up, ny))));
+}
+
+static void touch_rec(vr_scene* s, int idx, int depth)
+{
+    int c, guard = 0;
+    if (depth > 512) return;
+    s->place.inst[idx].version++;
+    for (c = s->place.inst[idx].first_child; c >= 0 && guard++ <= s->place.count; c = s->place.inst[c].next_sibling)
+        touch_rec(s, c, depth + 1);
+}
+
+void vr_inst_touch(vr_scene* s, int idx)
+{
+    vr_inst* in;
+    if (!s || idx < 0 || idx >= s->place.count) return;
+    in = &s->place.inst[idx];
+    if (in->kind == VK_MESH && in->parent >= 0) s->place.inst[in->parent].version++;
+    touch_rec(s, idx, 0);
+}
+
+static void compute_bounds(vr_scene* s)
+{
+    int i, any = 0;
+    v3 mn = v3make(1e30f, 1e30f, 1e30f), mx = v3make(-1e30f, -1e30f, -1e30f);
+    for (i = 0; i < s->nparts; i++) {
+        const vr_rpart* rp = &s->parts[i];
+        if (rp->hidden || rp->tpl < 0 || rp->radius > 1500.0f) continue;
+        mn = v3make(fminf(mn.x, rp->bmin.x), fminf(mn.y, rp->bmin.y), fminf(mn.z, rp->bmin.z));
+        mx = v3make(fmaxf(mx.x, rp->bmax.x), fmaxf(mx.y, rp->bmax.y), fmaxf(mx.z, rp->bmax.z));
+        any = 1;
+    }
+    if (!any) {
+        mn = v3make(-50, -5, -50);
+        mx = v3make(50, 20, 50);
+    }
+    s->map_min = mn;
+    s->map_max = mx;
+}
+
+static void scene_free(vr_scene* s)
+{
+    int i;
+    if (!s) return;
+    if (s->vm) lvm_destroy(s->vm);
+    vr_raster_free(s);
+    if (s->pool) vr_pool_destroy(s->pool);
+    if (s->parts) {
+        for (i = 0; i < s->nparts; i++) {
+            free(s->parts[i].wp);
+            free(s->parts[i].wn);
+            free(s->parts[i].col);
+            free(s->parts[i].fn);
+        }
+        free(s->parts);
+    }
+    free(s->order);
+    free(s->order_key);
+    for (i = 0; i < TPL_COUNT; i++) vr_mesh_free(&s->tpl[i]);
+    vr_mesh_free(&s->ch.avatar);
+    free(s->ch.avatar_tex.px);
+    vr_place_free(&s->place);
+    free(s);
+}
+
+VR_API vr_scene* vr_open(const char* path_utf8)
+{
+    vr_scene* s;
+    unsigned char* data;
+    size_t size = 0;
+    int i, n;
+    if (!path_utf8 || !*path_utf8) {
+        vr_set_error("no place path given");
+        return NULL;
+    }
+    data = vr_read_file(path_utf8, &size);
+    if (!data) {
+        vr_set_error("could not read place file");
+        return NULL;
+    }
+    s = (vr_scene*)calloc(1, sizeof(vr_scene));
+    if (!s) {
+        free(data);
+        vr_set_error("out of memory");
+        return NULL;
+    }
+    if (!vr_place_load(&s->place, data, size)) {
+        free(data);
+        free(s);
+        return NULL;
+    }
+    free(data);
+    s->workspace = -1;
+    s->lighting = -1;
+    s->camera_part = -1;
+    for (i = 0; i < s->place.count; i++) {
+        const vr_inst* in = &s->place.inst[i];
+        if (in->kind == VK_WORKSPACE && s->workspace < 0 && in->parent < 0) s->workspace = i;
+        if (in->kind == VK_LIGHTING && s->lighting < 0 && in->parent < 0) s->lighting = i;
+    }
+    if (s->workspace < 0) {
+        for (i = 0; i < s->place.count; i++)
+            if (s->place.inst[i].kind == VK_WORKSPACE) { s->workspace = i; break; }
+    }
+    if (s->workspace < 0) {
+        s->workspace = vr_place_new_inst(&s->place, "Workspace", "Workspace", -1);
+        if (s->workspace < 0) {
+            vr_set_error("out of memory");
+            scene_free(s);
+            return NULL;
+        }
+    }
+    if (s->lighting >= 0) s->place.lighting.has_sky = vr_place_find_child_class(&s->place, s->lighting, "Sky") >= 0;
+    if (!vr_build_templates(s) || !vr_build_parts(s)) {
+        scene_free(s);
+        return NULL;
+    }
+    n = vr_cpu_count();
+    if (n > 16) n = 16;
+    if (n < 1) n = 1;
+    s->pool = vr_pool_create(n);
+    s->nthreads = vr_pool_threads(s->pool);
+    vr_compute_lighting(s);
+    s->camera_part = vr_place_find_child(&s->place, s->workspace, "CameraPart");
+    vr_update_parts(s);
+    compute_bounds(s);
+    vr_update_camera(s);
+    vr_update_parts(s);
+    vr_char_init(s);
+    s->vm = lvm_create(s);
+    if (s->vm) lvm_start_scripts(s->vm);
+    vr_log("opened place with %d instances and %d parts using %d threads", s->place.count, s->nparts, s->nthreads);
+    return s;
+}
+
+VR_API void vr_close(vr_scene* s)
+{
+    scene_free(s);
+}
+
+VR_API void vr_step(vr_scene* s, double dt_seconds)
+{
+    if (!s) {
+        vr_set_error("scene is null");
+        return;
+    }
+    if (!(dt_seconds >= 0.0) || dt_seconds > 1e6) dt_seconds = 0.0;
+    if (dt_seconds > 0.25) dt_seconds = 0.25;
+    s->time += dt_seconds;
+    if (s->vm) lvm_step(s->vm, dt_seconds);
+    vr_update_camera(s);
+    vr_update_parts(s);
+    vr_char_step(s, dt_seconds);
+}
+
+VR_API int vr_render(vr_scene* s, unsigned int* bgra, int width, int height, int stride_bytes)
+{
+    int n = 0, i;
+    if (!s) {
+        vr_set_error("scene is null");
+        return 0;
+    }
+    if (!bgra) {
+        vr_set_error("pixel buffer is null");
+        return 0;
+    }
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096 || (long long)width * height > 12LL * 1024 * 1024) {
+        vr_set_error("render size %dx%d is out of range", width, height);
+        return 0;
+    }
+    if (stride_bytes < width * 4 || (stride_bytes & 3)) {
+        vr_set_error("stride %d is invalid for width %d", stride_bytes, width);
+        return 0;
+    }
+    for (i = 0; i < s->place.count; i++)
+        if (s->place.inst[i].kind == VK_PART) n++;
+    if (n != s->nparts) {
+        if (!vr_build_parts(s)) return 0;
+    }
+    vr_update_camera(s);
+    vr_update_parts(s);
+    s->ch.last_w = width;
+    s->ch.last_h = height;
+    if (!vr_render_frame(s, (uint32_t*)bgra, width, height, stride_bytes)) return 0;
+    s->frame++;
+    return 1;
+}
+
+VR_API int vr_pointer(vr_scene* s, int kind, float x, float y, int width, int height)
+{
+    if (!s) {
+        vr_set_error("scene is null");
+        return 0;
+    }
+    if (kind < 0 || kind > 2) {
+        vr_set_error("pointer kind %d is invalid", kind);
+        return 0;
+    }
+    if (width <= 0 || height <= 0 || !(x == x) || !(y == y)) {
+        vr_set_error("pointer viewport is invalid");
+        return 0;
+    }
+    return vr_char_pointer(s, kind, x, y, width, height);
+}
+
+VR_API int vr_load_avatar_obj(vr_scene* s, const char* obj_path_utf8, const char* texture_png_path_utf8)
+{
+    vr_mesh m;
+    vr_tex t;
+    int i;
+    v3 mn, mx, c;
+    float sc, hgt;
+    if (!s) {
+        vr_set_error("scene is null");
+        return 0;
+    }
+    memset(&m, 0, sizeof(m));
+    memset(&t, 0, sizeof(t));
+    if (!obj_path_utf8) {
+        vr_set_error("obj path is null");
+        return 0;
+    }
+    if (!vr_load_obj(obj_path_utf8, &m)) return 0;
+    if (texture_png_path_utf8 && *texture_png_path_utf8) {
+        if (!vr_load_png(texture_png_path_utf8, &t)) {
+            vr_mesh_free(&m);
+            return 0;
+        }
+    }
+    mn = v3make(1e30f, 1e30f, 1e30f);
+    mx = v3make(-1e30f, -1e30f, -1e30f);
+    for (i = 0; i < m.nv; i++) {
+        v3 p = m.p[i];
+        mn = v3make(fminf(mn.x, p.x), fminf(mn.y, p.y), fminf(mn.z, p.z));
+        mx = v3make(fmaxf(mx.x, p.x), fmaxf(mx.y, p.y), fmaxf(mx.z, p.z));
+    }
+    hgt = mx.y - mn.y;
+    if (!(hgt > 1e-6f) || hgt > 1e7f) {
+        vr_mesh_free(&m);
+        free(t.px);
+        vr_set_error("avatar mesh has no height");
+        return 0;
+    }
+    sc = 5.2f / hgt;
+    c = v3make((mn.x + mx.x) * 0.5f, mn.y, (mn.z + mx.z) * 0.5f);
+    for (i = 0; i < m.nv; i++) {
+        v3 p = v3scale(v3sub(m.p[i], c), sc);
+        p.y -= s->ch.feet;
+        m.p[i] = p;
+    }
+    vr_mesh_free(&s->ch.avatar);
+    free(s->ch.avatar_tex.px);
+    s->ch.avatar = m;
+    s->ch.avatar_tex = t;
+    s->ch.has_avatar = 1;
+    s->ch.half = v3make(fmaxf(1.0f, (mx.x - mn.x) * sc * 0.5f), 2.6f, fmaxf(0.5f, (mx.z - mn.z) * sc * 0.5f));
+    return 1;
+}
+
+VR_API const char* vr_last_error(void)
+{
+    return vr_get_error_text();
+}
