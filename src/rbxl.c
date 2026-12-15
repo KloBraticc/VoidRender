@@ -192,9 +192,13 @@ static void apply_lighting(vr_place* pl, vr_inst* in, const char* prop, int type
     } else if (type == 0x01) {
         const char* s = (const char*)val;
         if (!strcmp(prop, "TimeOfDay")) {
-            int h = 0, m = 0, sec = 0;
-            if (sscanf(s, "%d:%d:%d", &h, &m, &sec) >= 1)
+            char* e;
+            long h = strtol(s, &e, 10), m = 0, sec = 0;
+            if (e != s) {
+                if (*e == ':') m = strtol(e + 1, &e, 10);
+                if (*e == ':') sec = strtol(e + 1, &e, 10);
                 L->clock_time = (float)h + (float)m / 60.0f + (float)sec / 3600.0f;
+            }
         }
     }
 }

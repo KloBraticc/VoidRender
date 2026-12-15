@@ -666,10 +666,14 @@ static int write_prop(lvm* vm, int idx, const char* k, Value v)
             return 1;
         }
         if (!strcmp(k, "TimeOfDay")) {
-            int h = 0, m = 0, s = 0;
+            long h = 0, m = 0, s = 0;
+            char* e;
             const char* t = vstr(v);
             if (!t) return lvm_error(vm, "TimeOfDay expects a string"), 0;
-            if (sscanf(t, "%d:%d:%d", &h, &m, &s) >= 1) {
+            h = strtol(t, &e, 10);
+            if (e != t) {
+                if (*e == ':') m = strtol(e + 1, &e, 10);
+                if (*e == ':') s = strtol(e + 1, &e, 10);
                 L->clock_time = (float)fmod(fabs(h + m / 60.0 + s / 3600.0), 24.0);
                 lighting_changed(vm);
             }

@@ -29,6 +29,7 @@ static inline i4 i4_set1(int32_t a) { return _mm_set1_epi32(a); }
 static inline i4 i4_setr(int32_t a, int32_t b, int32_t c, int32_t d) { return _mm_setr_epi32(a, b, c, d); }
 static inline i4 i4_add(i4 a, i4 b) { return _mm_add_epi32(a, b); }
 static inline i4 i4_or(i4 a, i4 b) { return _mm_or_si128(a, b); }
+static inline i4 i4_xor(i4 a, i4 b) { return _mm_xor_si128(a, b); }
 static inline i4 i4_and(i4 a, i4 b) { return _mm_and_si128(a, b); }
 static inline i4 i4_andnot(i4 a, i4 b) { return _mm_andnot_si128(a, b); }
 static inline i4 i4_sign_clear_mask(i4 a) { return _mm_cmpgt_epi32(a, _mm_set1_epi32(-1)); }
@@ -70,6 +71,7 @@ static inline i4 i4_setr(int32_t a, int32_t b, int32_t c, int32_t d) { i4 r; r.v
 #define VR_I4_OP(name, expr) static inline i4 name(i4 a, i4 b) { i4 r; int i; for (i = 0; i < 4; i++) r.v[i] = (expr); return r; }
 VR_I4_OP(i4_add, (int32_t)((uint32_t)a.v[i] + (uint32_t)b.v[i]))
 VR_I4_OP(i4_or, a.v[i] | b.v[i])
+VR_I4_OP(i4_xor, a.v[i] ^ b.v[i])
 VR_I4_OP(i4_and, a.v[i] & b.v[i])
 VR_I4_OP(i4_andnot, ~a.v[i] & b.v[i])
 static inline i4 i4_sign_clear_mask(i4 a) { i4 r; int i; for (i = 0; i < 4; i++) r.v[i] = a.v[i] >= 0 ? -1 : 0; return r; }

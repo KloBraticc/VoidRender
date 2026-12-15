@@ -235,7 +235,11 @@ FILE* vr_fopen_utf8(const char* path, const char* mode)
     n = MultiByteToWideChar(CP_UTF8, 0, mode, -1, wmode, 16);
     if (n <= 0)
         return NULL;
-    return _wfopen(wpath, wmode);
+    {
+        FILE* f = NULL;
+        if (_wfopen_s(&f, wpath, wmode) != 0) return NULL;
+        return f;
+    }
 #else
     if (!path || !mode)
         return NULL;

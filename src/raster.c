@@ -2,6 +2,7 @@
 #include "simd.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 
 #define TILE 64
 #define TF_FLAT 1
@@ -9,8 +10,9 @@
 #define TF_FLATN 4
 #define NATTR 8
 #define SKY_N 256
-#define SRGB_N 4096
 #define SH_PAD 2
+#define AO_S 4
+#define AO_SHIFT 2
 
 typedef struct rtri {
     int minx, miny, maxx, maxy;
@@ -115,6 +117,19 @@ typedef struct rctx {
     uint32_t* gal;
     uint32_t* gn;
     uint32_t* ldr;
+    uint32_t* fx;
+    uint64_t* ghash;
+    uint64_t* thash;
+    unsigned char* tdirty;
+    int tcap;
+    int cache_ok, fx_ok, sh_ok;
+    float* shc;
+    float* shz;
+    uint64_t pgsig;
+    uint64_t gsig;
+    unsigned shadow_gen;
+    int cr[4], pcr[4], crb[4];
+    cfr proot;
     size_t npx_cap;
     float* ao;
     float* aot;
@@ -129,10 +144,9 @@ typedef struct rctx {
     sjob jobs[160];
     int njobs;
     float sky[SKY_N][3];
-    float srgb[SRGB_N + 1];
     unsigned light_ver;
     int light_init;
-    v3 L, sun, amb_up, amb_down, fogc;
+    v3 L, sun, amb_up, amb_down, fogc, hor, zen, gnd;
     float fog_start, fog_inv, fog_k, fog_max, exposure;
     float sun_cos;
     int quality, ssao_on, fxaa_on, pcf_on;
@@ -780,28 +794,16 @@ static void sky_at(const rctx* R, float dy, float* o)
     o[2] = R->sky[i][2] + (R->sky[i + 1][2] - R->sky[i][2]) * t;
 }
 
-static inline float aces(float x)
-{
-    float r = x * (2.51f * x + 0.03f) / (x * (2.43f * x + 0.59f) + 0.14f);
-    return r < 0 ? 0 : (r > 1 ? 1 : r);
-}
-
 static void sky4(const rctx* R, f4 dy, float* r, float* g, float* b)
 {
-    f4 f = f4_mul(f4_add(f4_mul(dy, f4_set1(0.5f)), f4_set1(0.5f)), f4_set1((float)(SKY_N - 1)));
-    float fa[4];
-    int lane;
-    f = f4_min(f4_max(f, f4_set1(0.0f)), f4_set1((float)(SKY_N - 1) - 0.001f));
-    f4_store(fa, f);
-    for (lane = 0; lane < 4; lane++) {
-        int i = (int)fa[lane];
-        float t = fa[lane] - (float)i;
-        const float* a = R->sky[i];
-        const float* c = R->sky[i + 1];
-        r[lane] = a[0] + (c[0] - a[0]) * t;
-        g[lane] = a[1] + (c[1] - a[1]) * t;
-        b[lane] = a[2] + (c[2] - a[2]) * t;
-    }
+    f4 zero = f4_set1(0.0f), one = f4_set1(1.0f);
+    f4 up = f4_max(dy, zero), a1 = f4_sqrt(up), a2 = f4_sqrt(a1), a3 = f4_sqrt(a2);
+    f4 tu = f4_mul(a2, a3), td = f4_min(f4_mul(f4_sub(zero, dy), f4_set1(5.0f)), one);
+    i4 above = f4_cmpgt(dy, f4_set1(-1e-9f));
+    f4 t = f4_select(above, tu, td);
+    f4_store(r, f4_add(f4_set1(R->hor.x), f4_mul(t, f4_select(above, f4_set1(R->zen.x - R->hor.x), f4_set1(R->gnd.x - R->hor.x)))));
+    f4_store(g, f4_add(f4_set1(R->hor.y), f4_mul(t, f4_select(above, f4_set1(R->zen.y - R->hor.y), f4_set1(R->gnd.y - R->hor.y)))));
+    f4_store(b, f4_add(f4_set1(R->hor.z), f4_mul(t, f4_select(above, f4_set1(R->zen.z - R->hor.z), f4_set1(R->gnd.z - R->hor.z)))));
 }
 
 static void build_sky(rctx* R)
@@ -813,7 +815,7 @@ static void build_sky(rctx* R)
         float y = (float)i / (float)(SKY_N - 1) * 2.0f - 1.0f;
         v3 c;
         if (y >= 0) {
-            float t = powf(y, 0.4f);
+            float t = powf(y, 0.375f);
             c = v3lerp(s->sky_horizon, s->sky_zenith, t);
         } else {
             float t = -y * 5.0f;
@@ -824,14 +826,10 @@ static void build_sky(rctx* R)
         R->sky[i][1] = c.y;
         R->sky[i][2] = c.z;
     }
-    for (i = 0; i <= SRGB_N; i++) {
-        float t = (float)i / (float)SRGB_N, x;
-        float v;
-        x = t < 0.9999f ? aces(t / (1.0f - t)) : 1.0f;
-        v = x <= 0.0031308f ? x * 12.92f : 1.055f * powf(x, 1.0f / 2.4f) - 0.055f;
-        R->srgb[i] = v * 255.0f;
-    }
     R->L = s->sun_dir;
+    R->hor = s->sky_horizon;
+    R->zen = s->sky_zenith;
+    R->gnd = ground;
     R->sun = s->sun_col;
     R->amb_up = s->amb_up;
     R->amb_down = s->amb_down;
@@ -1063,6 +1061,25 @@ static void draw_trans(const rctx* R, const rtri* t, int tx0, int ty0, int tx1, 
     }
 }
 
+static uint64_t hmix(uint64_t h, const void* data, size_t words)
+{
+    const uint32_t* p = (const uint32_t*)data;
+    i4 acc = i4_set1((int32_t)(uint32_t)h), acc2 = i4_set1((int32_t)(uint32_t)(h >> 32));
+    uint32_t lanes[8];
+    size_t i = 0;
+    int k;
+    for (; i + 4 <= words; i += 4) {
+        i4 v = i4_load(p + i);
+        acc = i4_add(i4_xor(acc, v), i4_or(i4_sll(acc, 5), i4_srl(acc, 27)));
+        acc2 = i4_xor(i4_add(acc2, v), i4_or(i4_sll(acc2, 13), i4_srl(acc2, 19)));
+    }
+    i4_store(lanes, acc);
+    i4_store(lanes + 4, acc2);
+    for (; i < words; i++) h = (h ^ p[i]) * 0x100000001b3ULL;
+    for (k = 0; k < 8; k++) h = (h ^ lanes[k]) * 0x100000001b3ULL;
+    return h;
+}
+
 static void gb_tile(rctx* R, int index)
 {
     vr_scene* s = R->s;
@@ -1083,6 +1100,16 @@ static void gb_tile(rctx* R, int index)
         const tbuf* b = &R->chr.op;
         for (i = b->cnt[index]; i < b->cnt[index + 1]; i++)
             draw_gb(R, &b->t[b->idx[i]], x0, y0, x1, y1);
+    }
+    {
+        uint64_t hh = 0xcbf29ce484222325ULL;
+        for (y = y0; y <= y1; y++) {
+            size_t o = (size_t)y * (size_t)R->w + (size_t)x0, n = (size_t)(x1 - x0 + 1);
+            hh = hmix(hh, R->zb + o, n);
+            hh = hmix(hh, R->gal + o, n);
+            hh = hmix(hh, R->gn + o, n);
+        }
+        R->ghash[index] = hh;
     }
 }
 
@@ -1253,7 +1280,7 @@ static void prepare_shadows(rctx* R)
     R->njobs = 0;
     for (i = 0; i < s->nparts; i++) {
         const vr_rpart* rp = &s->parts[i];
-        if (rp->hidden || rp->tpl < 0 || rp->alpha < 0.5f) continue;
+        if (rp->hidden || rp->tpl < 0 || rp->alpha < 0.99f || rp->material == 2048 || rp->radius > 1500.0f) continue;
         vs = (vs ^ (unsigned)rp->inst) * 16777619u;
         vs = (vs ^ rp->version) * 16777619u;
     }
@@ -1274,7 +1301,7 @@ static void prepare_shadows(rctx* R)
         far = dmax < 120.0f ? 120.0f : (dmax > 1500.0f ? 1500.0f : dmax);
         for (i = 0; i < s->nparts; i++) {
             const vr_rpart* rp = &s->parts[i];
-            if (rp->hidden || rp->tpl < 0 || rp->alpha < 0.5f) continue;
+            if (rp->hidden || rp->tpl < 0 || rp->alpha < 0.99f || rp->material == 2048 || rp->radius > 1500.0f) continue;
             n += (size_t)s->tpl[rp->tpl].ntri * 3;
         }
         if (soup_reserve(&R->soup, &R->soup_cap, n + 3)) {
@@ -1283,7 +1310,7 @@ static void prepare_shadows(rctx* R)
                 const vr_rpart* rp = &s->parts[i];
                 const vr_mesh* m;
                 int k;
-                if (rp->hidden || rp->tpl < 0 || rp->alpha < 0.5f) continue;
+                if (rp->hidden || rp->tpl < 0 || rp->alpha < 0.99f || rp->material == 2048 || rp->radius > 1500.0f) continue;
                 m = &s->tpl[rp->tpl];
                 for (k = 0; k < m->ntri * 3; k++) R->soup[R->soup_n++] = rp->wp[m->idx[k]];
             }
@@ -1293,6 +1320,7 @@ static void prepare_shadows(rctx* R)
             frustum_pts(R, 0.3f, far, pts);
             smap_prepare(&R->casc[1], res1, R->L, pts, 8, s, 1, R->soup, R->soup_n / 3);
             R->casc[1].zfar = far;
+            R->shadow_gen++;
             if (R->casc[0].valid) add_jobs(R, &R->casc[0]);
             if (R->casc[1].valid) add_jobs(R, &R->casc[1]);
         }
@@ -1359,7 +1387,7 @@ static void stage_ssao(void* ctx, int index)
     if (y1 > R->h2) y1 = R->h2;
     for (y2 = y0; y2 < y1; y2++) {
         for (x2 = 0; x2 < R->w2; x2++) {
-            int x = x2 * 2, y = y2 * 2;
+            int x = x2 * AO_S + AO_S / 2, y = y2 * AO_S + AO_S / 2;
             size_t i;
             float iw, z, px, py, rp, occ = 0, rot, cnt = 0;
             v3 N, Nv, P;
@@ -1415,7 +1443,7 @@ static void stage_blur(void* ctx, int index)
     if (y1 > R->h2) y1 = R->h2;
     for (y2 = y0; y2 < y1; y2++) {
         for (x2 = 0; x2 < R->w2; x2++) {
-            int xx = x2 * 2 < R->w ? x2 * 2 : R->w - 1, yy = y2 * 2 < R->h ? y2 * 2 : R->h - 1;
+            int xx = x2 * AO_S + AO_S / 2 < R->w ? x2 * AO_S + AO_S / 2 : R->w - 1, yy = y2 * AO_S + AO_S / 2 < R->h ? y2 * AO_S + AO_S / 2 : R->h - 1;
             float zc = R->zb[(size_t)yy * (size_t)R->w + (size_t)xx], sum = 0, wsum = 0;
             int dx, dy;
             for (dy = -1; dy <= 2; dy++) {
@@ -1425,8 +1453,8 @@ static void stage_blur(void* ctx, int index)
                     int sx = x2 + dx, fx, fy;
                     float zs;
                     if (sx < 0 || sx >= R->w2) continue;
-                    fx = sx * 2 < R->w ? sx * 2 : R->w - 1;
-                    fy = sy * 2 < R->h ? sy * 2 : R->h - 1;
+                    fx = sx * AO_S + AO_S / 2 < R->w ? sx * AO_S + AO_S / 2 : R->w - 1;
+                    fy = sy * AO_S + AO_S / 2 < R->h ? sy * AO_S + AO_S / 2 : R->h - 1;
                     zs = R->zb[(size_t)fy * (size_t)R->w + (size_t)fx];
                     if (fabsf(zs - zc) > zc * 0.08f) continue;
                     sum += R->ao[(size_t)sy * (size_t)R->w2 + (size_t)sx];
@@ -1445,10 +1473,10 @@ static void tonemap_tile(const rctx* R, const float* th, int x0, int y0, int x1,
     static const float bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
     int y, x, k;
     float ia = 2.0f / (float)(R->w > R->h ? R->w : R->h);
-    f4 one = f4_set1(1.0f), sn = f4_set1((float)SRGB_N), lanef = f4_setr(0, 1, 2, 3);
+    f4 one = f4_set1(1.0f), lanef = f4_setr(0, 1, 2, 3);
     for (y = y0; y <= y1; y++) {
         size_t off = (size_t)(y - y0) * TILE;
-        uint32_t* dst = R->fxaa_on ? R->ldr + (size_t)y * (size_t)R->w : (uint32_t*)((unsigned char*)R->out + (size_t)y * (size_t)R->stride);
+        uint32_t* dst = R->ldr + (size_t)y * (size_t)R->w;
         float vy = ((float)y - R->hh) * ia;
         f4 vy2 = f4_set1(vy * vy);
         f4 dth = f4_setr(bayer[(y & 3) * 4 + (x0 & 3)], bayer[(y & 3) * 4 + ((x0 + 1) & 3)], bayer[(y & 3) * 4 + ((x0 + 2) & 3)], bayer[(y & 3) * 4 + ((x0 + 3) & 3)]);
@@ -1458,19 +1486,18 @@ static void tonemap_tile(const rctx* R, const float* th, int x0, int y0, int x1,
             f4 vig = f4_max(f4_sub(one, f4_mul(f4_set1(0.22f), f4_add(f4_mul(vx, vx), vy2))), f4_set1(0.5f));
             float q[3][4];
             uint32_t px[4];
-            int lane, n = x1 - x + 1;
+            int n = x1 - x + 1;
             vig = f4_mul(vig, f4_set1(R->exposure));
             for (k = 0; k < 3; k++) {
                 f4 v = f4_max(f4_mul(f4_load(th + k * TPX + off + (size_t)(x - x0)), vig), f4_set1(0.0f));
-                int32_t id[4];
-                v = f4_mul(f4_div(v, f4_add(one, v)), sn);
-                i4_store((uint32_t*)id, f4_to_i4(v));
-                for (lane = 0; lane < 4; lane++) {
-                    int ix = id[lane];
-                    if (ix < 0) ix = 0;
-                    if (ix > SRGB_N) ix = SRGB_N;
-                    q[k][lane] = R->srgb[ix];
-                }
+                f4 s1, s2, s3;
+                v = f4_div(f4_mul(v, f4_add(f4_mul(v, f4_set1(2.51f)), f4_set1(0.03f))), f4_add(f4_mul(v, f4_add(f4_mul(v, f4_set1(2.43f)), f4_set1(0.59f))), f4_set1(0.14f)));
+                v = f4_min(v, one);
+                s1 = f4_sqrt(v);
+                s2 = f4_sqrt(s1);
+                s3 = f4_sqrt(s2);
+                v = f4_add(f4_add(f4_mul(s1, f4_set1(0.585122381f)), f4_mul(s2, f4_set1(0.783140355f))), f4_mul(s3, f4_set1(-0.368262736f)));
+                f4_store(q[k], f4_mul(f4_max(v, f4_set1(0.0f)), f4_set1(255.0f)));
             }
             {
                 f4 r = f4_add(f4_load(q[0]), dth), g = f4_add(f4_load(q[1]), dth), b = f4_add(f4_load(q[2]), dth);
@@ -1514,6 +1541,25 @@ static void stage_light(void* ctx, int index)
     i4 m10 = i4_set1(1023), m8 = i4_set1(255);
     if (x1 > R->w - 1) x1 = R->w - 1;
     if (y1 > R->h - 1) y1 = R->h - 1;
+    {
+        uint64_t hh = R->ghash[index] ^ R->gsig;
+        if (R->ssao_on) {
+            int ay;
+            for (ay = y0 >> AO_SHIFT; ay <= (y1 >> AO_SHIFT); ay++)
+                hh = hmix(hh, R->aot + (size_t)ay * (size_t)R->w2 + (size_t)(x0 >> AO_SHIFT), (size_t)((x1 >> AO_SHIFT) - (x0 >> AO_SHIFT) + 1));
+        }
+        if (R->trans.cnt && R->trans.ntiles == R->ntiles) {
+            const tbuf* b = &R->trans;
+            for (i = b->cnt[index]; i < b->cnt[index + 1]; i++)
+                hh = hmix(hh, &b->t[b->idx[i]], offsetof(rtri, tex) / 4);
+        }
+        if (R->cache_ok && hh == R->thash[index] && (x1 < R->crb[0] || x0 > R->crb[2] || y1 < R->crb[1] || y0 > R->crb[3])) {
+            R->tdirty[index] = 0;
+            return;
+        }
+        R->thash[index] = hh;
+        R->tdirty[index] = 1;
+    }
     for (y = y0; y <= y1; y++) {
         float ny = -((float)y + 0.5f - R->hh) / R->focal;
         v3 base = v3add(c->fwd, v3scale(c->up, ny));
@@ -1569,6 +1615,7 @@ static void stage_light(void* ctx, int index)
                 float ks[4], shn[4], met[4], env[4], emi[4], f0[4], fogm[4], sh[4], aov[4], ndla[4], zz[4];
                 int mats[4], kmax = 0, anyenv = 0, anyem = 0, anyspec = 0, uniform;
                 uint32_t gaa[4];
+                float pa[4], pb[4], pc[4], na[4], nb[4], nc[4];
                 f4 ksv, metv, envv, f0v, sha, kd, t, ambr, ambg, ambb, cr, cg, cb, dirv, aov4;
                 i4_store(gaa, ga);
                 f4_store(ndla, ndl);
@@ -1576,6 +1623,12 @@ static void stage_light(void* ctx, int index)
                 ar = f4_mul(ar, ar);
                 ag = f4_mul(ag, ag);
                 ab = f4_mul(ab, ab);
+                f4_store(pa, px);
+                f4_store(pb, py);
+                f4_store(pc, pz);
+                f4_store(na, nx);
+                f4_store(nb, nyv);
+                f4_store(nc, nz);
                 uniform = (gaa[0] >> 24) == (gaa[1] >> 24) && (gaa[0] >> 24) == (gaa[2] >> 24) && (gaa[0] >> 24) == (gaa[3] >> 24);
                 for (lane = 0; lane < 4; lane++) {
                     int mc = (gm & (1 << lane)) ? (int)(gaa[lane] >> 24) : M_PLASTIC;
@@ -1595,24 +1648,31 @@ static void stage_light(void* ctx, int index)
                     if (m->env > 0) anyenv = 1;
                     if (m->emissive > 0) anyem = 1;
                     if (m->ks > 0) anyspec = 1;
-                    aov[lane] = R->ssao_on ? R->aot[(size_t)(y >> 1) * (size_t)R->w2 + (size_t)((x + lane) >> 1)] : 1.0f;
+                    aov[lane] = R->ssao_on ? R->aot[(size_t)(y >> AO_SHIFT) * (size_t)R->w2 + (size_t)((x + lane) >> AO_SHIFT)] : 1.0f;
                     sh[lane] = 0.0f;
                     if ((gm & (1 << lane)) && ndla[lane] > 0) {
-                        float pa[4], pb[4], pc[4], na[4], nb[4], nc[4];
-                        f4_store(pa, px);
-                        f4_store(pb, py);
-                        f4_store(pc, pz);
-                        f4_store(na, nx);
-                        f4_store(nb, nyv);
-                        f4_store(nc, nz);
-                        sh[lane] = shadow_at(R, v3make(pa[lane], pb[lane], pc[lane]), v3make(na[lane], nb[lane], nc[lane]), zz[lane]);
+                        size_t pi = row + (size_t)x + (size_t)lane;
+                        float iwl = 1.0f / zz[lane], sc;
+                        v3 pp = v3make(pa[lane], pb[lane], pc[lane]), pn = v3make(na[lane], nb[lane], nc[lane]);
+                        if (R->sh_ok && R->shz[pi] == iwl) {
+                            sc = R->shc[pi];
+                        } else {
+                            float r = -1.0f;
+                            if (zz[lane] < R->casc[0].zfar) r = smap_look(&R->casc[0], pp, pn, R->pcf_on);
+                            if (r < 0) r = smap_look(&R->casc[1], pp, pn, R->pcf_on);
+                            sc = r >= 0 ? r : 1.0f;
+                            R->shc[pi] = sc;
+                            R->shz[pi] = iwl;
+                        }
+                        if (R->chm.valid && sc > 0) {
+                            float r = smap_look(&R->chm, pp, pn, R->pcf_on);
+                            if (r >= 0 && r < sc) sc = r;
+                        }
+                        sh[lane] = sc;
                     }
                     if (m->noise > 0 && (gm & (1 << lane))) {
-                        float pa[4], pb[4], pc[4], kk, ra[4], rg[4], rb[4];
+                        float kk, ra[4], rg[4], rb[4];
                         v3 p;
-                        f4_store(pa, px);
-                        f4_store(pb, py);
-                        f4_store(pc, pz);
                         p = v3make(pa[lane], pb[lane], pc[lane]);
                         kk = vnoise(v3scale(p, m->nfreq)) * 0.65f + vnoise(v3scale(p, m->nfreq * 4.1f)) * 0.35f;
                         kk = 1.0f + m->noise * (kk * 2.0f - 1.0f);
@@ -1801,65 +1861,100 @@ static void ldr_sample(const rctx* R, float fx, float fy, float* o)
     }
 }
 
-static void stage_fxaa(void* ctx, int index)
+static void fxaa_tile(const rctx* R, int x0, int y0, int x1, int y1)
 {
-    rctx* R = (rctx*)ctx;
-    int y, x, y0 = index * R->rows_per_job, y1 = y0 + R->rows_per_job;
-    if (y1 > R->h) y1 = R->h;
-    for (y = y0; y < y1; y++) {
-        uint32_t* dst = (uint32_t*)((unsigned char*)R->out + (size_t)y * (size_t)R->stride);
+    int y, x;
+    for (y = y0; y <= y1; y++) {
+        uint32_t* dst = R->fx + (size_t)y * (size_t)R->w;
         const uint32_t* src = R->ldr + (size_t)y * (size_t)R->w;
-        for (x = 0; x < R->w; x++) {
-            float lm = (float)(src[x] >> 24) * (1.0f / 255.0f);
-            float ln = luma_at(R, x, y - 1), ls = luma_at(R, x, y + 1), le = luma_at(R, x + 1, y), lw = luma_at(R, x - 1, y);
-            float mn = lm, mx = lm, lnw, lne, lsw, lse, dx, dy, red, rcp, a[3], b[3], c[3], d[3], lb;
-            float cx = (float)x + 0.5f, cy = (float)y + 0.5f;
-            if (ln < mn) mn = ln;
-            if (ls < mn) mn = ls;
-            if (le < mn) mn = le;
-            if (lw < mn) mn = lw;
-            if (ln > mx) mx = ln;
-            if (ls > mx) mx = ls;
-            if (le > mx) mx = le;
-            if (lw > mx) mx = lw;
-            if (mx - mn < (0.0625f > mx * 0.125f ? 0.0625f : mx * 0.125f)) {
-                dst[x] = src[x] | 0xff000000u;
-                continue;
+        const uint32_t* up = R->ldr + (size_t)(y > 0 ? y - 1 : y) * (size_t)R->w;
+        const uint32_t* dn = R->ldr + (size_t)(y < R->h - 1 ? y + 1 : y) * (size_t)R->w;
+        for (x = x0; x <= x1; x++) {
+            if (x > 0 && x < R->w - 1) {
+                uint32_t c = src[x] >> 24, mxl = c, mnl = c, t;
+                t = up[x] >> 24; if (t > mxl) mxl = t; if (t < mnl) mnl = t;
+                t = dn[x] >> 24; if (t > mxl) mxl = t; if (t < mnl) mnl = t;
+                t = src[x - 1] >> 24; if (t > mxl) mxl = t; if (t < mnl) mnl = t;
+                t = src[x + 1] >> 24; if (t > mxl) mxl = t; if (t < mnl) mnl = t;
+                if ((mxl - mnl) * 8 < (mxl > 128 ? mxl : 128)) {
+                    dst[x] = src[x] | 0xff000000u;
+                    continue;
+                }
             }
-            lnw = luma_at(R, x - 1, y - 1);
-            lne = luma_at(R, x + 1, y - 1);
-            lsw = luma_at(R, x - 1, y + 1);
-            lse = luma_at(R, x + 1, y + 1);
-            dx = -((lnw + lne) - (lsw + lse));
-            dy = (lnw + lsw) - (lne + lse);
-            red = (lnw + lne + lsw + lse) * 0.25f * 0.125f;
-            if (red < 1.0f / 128.0f) red = 1.0f / 128.0f;
-            rcp = 1.0f / ((fabsf(dx) < fabsf(dy) ? fabsf(dx) : fabsf(dy)) + red);
-            dx *= rcp;
-            dy *= rcp;
-            if (dx > 8) dx = 8;
-            if (dx < -8) dx = -8;
-            if (dy > 8) dy = 8;
-            if (dy < -8) dy = -8;
-            ldr_sample(R, cx + dx * (1.0f / 3.0f - 0.5f), cy + dy * (1.0f / 3.0f - 0.5f), a);
-            ldr_sample(R, cx + dx * (2.0f / 3.0f - 0.5f), cy + dy * (2.0f / 3.0f - 0.5f), b);
-            ldr_sample(R, cx - dx * 0.5f, cy - dy * 0.5f, c);
-            ldr_sample(R, cx + dx * 0.5f, cy + dy * 0.5f, d);
-            a[0] = (a[0] + b[0]) * 0.5f;
-            a[1] = (a[1] + b[1]) * 0.5f;
-            a[2] = (a[2] + b[2]) * 0.5f;
-            b[0] = a[0] * 0.5f + (c[0] + d[0]) * 0.25f;
-            b[1] = a[1] * 0.5f + (c[1] + d[1]) * 0.25f;
-            b[2] = a[2] * 0.5f + (c[2] + d[2]) * 0.25f;
-            lb = (b[0] * 0.299f + b[1] * 0.587f + b[2] * 0.114f) * (1.0f / 255.0f);
-            if (lb < mn - 0.01f || lb > mx + 0.01f) {
-                b[0] = a[0];
-                b[1] = a[1];
-                b[2] = a[2];
+            {
+                float lm = (float)(src[x] >> 24) * (1.0f / 255.0f);
+                float ln = luma_at(R, x, y - 1), ls = luma_at(R, x, y + 1), le = luma_at(R, x + 1, y), lw = luma_at(R, x - 1, y);
+                float mn = lm, mx = lm, lnw, lne, lsw, lse, dx, dy, red, rcp, a[3], b[3], c[3], d[3], lb;
+                float cx = (float)x + 0.5f, cy = (float)y + 0.5f;
+                if (ln < mn) mn = ln;
+                if (ls < mn) mn = ls;
+                if (le < mn) mn = le;
+                if (lw < mn) mn = lw;
+                if (ln > mx) mx = ln;
+                if (ls > mx) mx = ls;
+                if (le > mx) mx = le;
+                if (lw > mx) mx = lw;
+                if (mx - mn < (0.0625f > mx * 0.125f ? 0.0625f : mx * 0.125f)) {
+                    dst[x] = src[x] | 0xff000000u;
+                    continue;
+                }
+                lnw = luma_at(R, x - 1, y - 1);
+                lne = luma_at(R, x + 1, y - 1);
+                lsw = luma_at(R, x - 1, y + 1);
+                lse = luma_at(R, x + 1, y + 1);
+                dx = -((lnw + lne) - (lsw + lse));
+                dy = (lnw + lsw) - (lne + lse);
+                red = (lnw + lne + lsw + lse) * 0.25f * 0.125f;
+                if (red < 1.0f / 128.0f) red = 1.0f / 128.0f;
+                rcp = 1.0f / ((fabsf(dx) < fabsf(dy) ? fabsf(dx) : fabsf(dy)) + red);
+                dx *= rcp;
+                dy *= rcp;
+                if (dx > 8) dx = 8;
+                if (dx < -8) dx = -8;
+                if (dy > 8) dy = 8;
+                if (dy < -8) dy = -8;
+                ldr_sample(R, cx + dx * (1.0f / 3.0f - 0.5f), cy + dy * (1.0f / 3.0f - 0.5f), a);
+                ldr_sample(R, cx + dx * (2.0f / 3.0f - 0.5f), cy + dy * (2.0f / 3.0f - 0.5f), b);
+                ldr_sample(R, cx - dx * 0.5f, cy - dy * 0.5f, c);
+                ldr_sample(R, cx + dx * 0.5f, cy + dy * 0.5f, d);
+                a[0] = (a[0] + b[0]) * 0.5f;
+                a[1] = (a[1] + b[1]) * 0.5f;
+                a[2] = (a[2] + b[2]) * 0.5f;
+                b[0] = a[0] * 0.5f + (c[0] + d[0]) * 0.25f;
+                b[1] = a[1] * 0.5f + (c[1] + d[1]) * 0.25f;
+                b[2] = a[2] * 0.5f + (c[2] + d[2]) * 0.25f;
+                lb = (b[0] * 0.299f + b[1] * 0.587f + b[2] * 0.114f) * (1.0f / 255.0f);
+                if (lb < mn - 0.01f || lb > mx + 0.01f) {
+                    b[0] = a[0];
+                    b[1] = a[1];
+                    b[2] = a[2];
+                }
+                dst[x] = 0xff000000u | ((uint32_t)(b[0] + 0.5f) << 16) | ((uint32_t)(b[1] + 0.5f) << 8) | (uint32_t)(b[2] + 0.5f);
             }
-            dst[x] = 0xff000000u | ((uint32_t)(b[0] + 0.5f) << 16) | ((uint32_t)(b[1] + 0.5f) << 8) | (uint32_t)(b[2] + 0.5f);
         }
     }
+}
+
+static void stage_out(void* ctx, int index)
+{
+    rctx* R = (rctx*)ctx;
+    int tx = index % R->tw, ty = index / R->tw;
+    int x0 = tx * TILE, y0 = ty * TILE, x1 = x0 + TILE - 1, y1 = y0 + TILE - 1, y;
+    const uint32_t* src = R->fxaa_on ? R->fx : R->ldr;
+    if (x1 > R->w - 1) x1 = R->w - 1;
+    if (y1 > R->h - 1) y1 = R->h - 1;
+    if (R->fxaa_on) {
+        int dx, dy, dirty = !R->fx_ok;
+        for (dy = -1; dy <= 1 && !dirty; dy++)
+            for (dx = -1; dx <= 1; dx++) {
+                int nx = tx + dx, ny = ty + dy;
+                if (nx < 0 || ny < 0 || nx >= R->tw || ny >= R->th) continue;
+                if (R->tdirty[ny * R->tw + nx]) dirty = 1;
+            }
+        if (dirty) fxaa_tile(R, x0, y0, x1, y1);
+    }
+    for (y = y0; y <= y1; y++)
+        memcpy((unsigned char*)R->out + (size_t)y * (size_t)R->stride + (size_t)x0 * 4, src + (size_t)y * (size_t)R->w + x0, sizeof(uint32_t) * (size_t)(x1 - x0 + 1));
 }
 
 static void chunk_job(void* ctx, int index)
@@ -1957,6 +2052,12 @@ void vr_raster_free(vr_scene* s)
         free(R->gal);
         free(R->gn);
         free(R->ldr);
+        free(R->fx);
+        free(R->shc);
+        free(R->shz);
+        free(R->ghash);
+        free(R->thash);
+        free(R->tdirty);
         free(R->ao);
         free(R->aot);
         free(R->soup);
@@ -1972,19 +2073,26 @@ void vr_raster_free(vr_scene* s)
 static int ensure_buffers(rctx* R)
 {
     size_t n = (size_t)R->w * (size_t)R->h + 8, n2;
-    R->w2 = (R->w + 1) / 2;
-    R->h2 = (R->h + 1) / 2;
+    R->w2 = (R->w + AO_S - 1) / AO_S;
+    R->h2 = (R->h + AO_S - 1) / AO_S;
     n2 = (size_t)R->w2 * (size_t)R->h2 + 8;
     if (n > R->npx_cap) {
         free(R->zb);
         free(R->gal);
         free(R->gn);
         free(R->ldr);
+        free(R->fx);
         R->zb = (float*)calloc(n, sizeof(float));
         R->gal = (uint32_t*)calloc(n, sizeof(uint32_t));
         R->gn = (uint32_t*)calloc(n, sizeof(uint32_t));
         R->ldr = (uint32_t*)calloc(n, sizeof(uint32_t));
-        if (!R->zb || !R->gal || !R->gn || !R->ldr) {
+        R->fx = (uint32_t*)calloc(n, sizeof(uint32_t));
+        free(R->shc);
+        free(R->shz);
+        R->shc = (float*)calloc(n, sizeof(float));
+        R->shz = (float*)calloc(n, sizeof(float));
+        R->cache_ok = R->fx_ok = 0;
+        if (!R->zb || !R->gal || !R->gn || !R->ldr || !R->fx || !R->shc || !R->shz) {
             R->npx_cap = 0;
             return 0;
         }
@@ -2001,13 +2109,27 @@ static int ensure_buffers(rctx* R)
         }
         R->n2_cap = n2;
     }
+    if (R->ntiles > R->tcap) {
+        free(R->ghash);
+        free(R->thash);
+        free(R->tdirty);
+        R->ghash = (uint64_t*)calloc((size_t)R->ntiles, sizeof(uint64_t));
+        R->thash = (uint64_t*)calloc((size_t)R->ntiles, sizeof(uint64_t));
+        R->tdirty = (unsigned char*)calloc((size_t)R->ntiles, 1);
+        R->cache_ok = R->fx_ok = 0;
+        if (!R->ghash || !R->thash || !R->tdirty) {
+            R->tcap = 0;
+            return 0;
+        }
+        R->tcap = R->ntiles;
+    }
     return 1;
 }
 
 int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
 {
     rctx* R = (rctx*)s->raster;
-    int i, nvis = 0, c, per, total_tr, nrows;
+    int i, nvis = 0, c, per, total_tr;
     const vr_camera* cam = &s->cam;
     float tanh_, hwf, hhf, kx, ky;
     if (!R) {
@@ -2103,9 +2225,55 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
         vr_pool_run(s->pool, stage_ssao, R, nb);
         vr_pool_run(s->pool, stage_blur, R, nb);
     }
+    {
+        float g[24];
+        cfr root;
+        memset(g, 0, sizeof(g));
+        g[0] = cam->eye.x; g[1] = cam->eye.y; g[2] = cam->eye.z;
+        g[3] = cam->fwd.x; g[4] = cam->fwd.y; g[5] = cam->fwd.z;
+        g[6] = cam->up.x; g[7] = cam->up.y; g[8] = R->focal;
+        g[9] = (float)w; g[10] = (float)h; g[11] = (float)s->light_version;
+        g[12] = (float)R->quality; g[13] = (float)R->shadow_gen; g[14] = R->exposure;
+        g[15] = (float)R->chm.valid;
+        R->gsig = hmix(0x84222325cbf29ce4ULL, g, 24);
+        R->sh_ok = R->cache_ok && R->gsig == R->pgsig;
+        R->pgsig = R->gsig;
+        R->cr[0] = R->cr[1] = 1 << 30;
+        R->cr[2] = R->cr[3] = -(1 << 30);
+        if (R->chm.valid) {
+            vr_char_get_frame(s, &root);
+        }
+        if (R->chm.valid && memcmp(&root, &R->proot, sizeof(root)) != 0) {
+            static const float depth[6] = { 6.0f, 0.0f, -8.0f, -30.0f, -90.0f, -250.0f };
+            int k, all = 0;
+            R->proot = root;
+            for (k = 0; k < 24; k++) {
+                float sx, sy, dep, du = (k & 1) ? 4.6f : -4.6f, dv = (k & 2) ? 4.6f : -4.6f;
+                v3 p = v3add(root.p, v3add(v3add(v3scale(R->chm.au, du), v3scale(R->chm.av, dv)), v3scale(R->L, depth[k >> 2])));
+                if (!vr_project(s, p, w, h, &sx, &sy, &dep)) {
+                    all = 1;
+                    break;
+                }
+                if ((int)sx - 2 < R->cr[0]) R->cr[0] = (int)sx - 2;
+                if ((int)sy - 2 < R->cr[1]) R->cr[1] = (int)sy - 2;
+                if ((int)sx + 2 > R->cr[2]) R->cr[2] = (int)sx + 2;
+                if ((int)sy + 2 > R->cr[3]) R->cr[3] = (int)sy + 2;
+            }
+            if (all) {
+                R->cr[0] = R->cr[1] = -(1 << 30);
+                R->cr[2] = R->cr[3] = 1 << 30;
+            }
+        }
+        memcpy(R->crb, R->cr, sizeof(R->cr));
+        if (R->pcr[0] < R->crb[0]) R->crb[0] = R->pcr[0];
+        if (R->pcr[1] < R->crb[1]) R->crb[1] = R->pcr[1];
+        if (R->pcr[2] > R->crb[2]) R->crb[2] = R->pcr[2];
+        if (R->pcr[3] > R->crb[3]) R->crb[3] = R->pcr[3];
+        memcpy(R->pcr, R->cr, sizeof(R->cr));
+    }
     vr_pool_run(s->pool, stage_light, R, R->ntiles);
-    R->rows_per_job = 16;
-    nrows = (h + R->rows_per_job - 1) / R->rows_per_job;
-    if (R->fxaa_on) vr_pool_run(s->pool, stage_fxaa, R, nrows);
+    vr_pool_run(s->pool, stage_out, R, R->ntiles);
+    R->cache_ok = 1;
+    R->fx_ok = R->fxaa_on;
     return 1;
 }

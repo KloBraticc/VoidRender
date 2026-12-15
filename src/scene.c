@@ -443,7 +443,7 @@ static int parse_mtl(const char* path, mtl_entry** out)
             list = grown;
             memset(&list[n], 0, sizeof(mtl_entry));
             while (*name == ' ' || *name == '\t') name++;
-            strncpy(list[n].name, name, sizeof(list[n].name) - 1);
+            snprintf(list[n].name, sizeof(list[n].name), "%s", name);
             list[n].name[strcspn(list[n].name, " \t")] = 0;
             list[n].kd[0] = list[n].kd[1] = list[n].kd[2] = 0.8f;
             n++;
@@ -455,7 +455,7 @@ static int parse_mtl(const char* path, mtl_entry** out)
         } else if (n > 0 && !strncmp(p, "map_Kd", 6) && (p[6] == ' ' || p[6] == '\t')) {
             char* file = p + 7;
             while (*file == ' ' || *file == '\t') file++;
-            strncpy(list[n - 1].map, file, sizeof(list[n - 1].map) - 1);
+            snprintf(list[n - 1].map, sizeof(list[n - 1].map), "%s", file);
         }
         line = next;
     }
