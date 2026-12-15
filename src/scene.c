@@ -15,56 +15,68 @@ static float smoothstepf(float a, float b, float x)
     return t * t * (3 - 2 * t);
 }
 
+static v3 lin3(v3 c)
+{
+    return v3make(powf(c.x > 0 ? c.x : 0, 2.2f), powf(c.y > 0 ? c.y : 0, 2.2f), powf(c.z > 0 ? c.z : 0, 2.2f));
+}
+
 void vr_compute_lighting(vr_scene* s)
 {
     const vr_lighting* L = &s->place.lighting;
-    float t = L->clock_time, ang, el, sunset, k;
-    v3 dz, dh, nz, nh, zen, hor;
+    float t = L->clock_time, lat, H, up, east, north, sunset, m, inten, bk;
+    v3 dir, trans, zen, hor, amb, oamb;
     t = fmodf(t, 24.0f);
     if (t < 0) t += 24.0f;
-    ang = (t - 6.0f) / 12.0f * 3.14159265f;
-    el = sinf(ang);
-    s->sun_dir = v3norm(v3make(-cosf(ang), el * 0.88f, el * 0.47f + 0.12f));
-    if (el < -0.05f) s->sun_dir = v3norm(v3make(cosf(ang), -el * 0.88f, 0.3f));
-    s->day = smoothstepf(-0.08f, 0.22f, el);
-    sunset = 1.0f - smoothstepf(0.02f, 0.5f, el);
-    k = 0.55f + 0.15f * (L->brightness < 0 ? 0 : (L->brightness > 6 ? 6 : L->brightness));
-    s->sun_col = v3scale(v3lerp(v3make(1.0f, 0.97f, 0.9f), v3make(1.0f, 0.66f, 0.38f), sunset), k * s->day);
-    if (s->day < 0.05f) s->sun_col = v3make(0.12f, 0.14f, 0.22f);
-    dz = v3make(0.30f, 0.52f, 0.92f);
-    dh = v3make(0.72f, 0.83f, 0.95f);
-    nz = v3make(0.02f, 0.03f, 0.08f);
-    nh = v3make(0.07f, 0.09f, 0.17f);
-    zen = v3lerp(nz, dz, s->day);
-    hor = v3lerp(nh, v3lerp(dh, v3make(0.98f, 0.70f, 0.48f), sunset * 0.85f), s->day);
+    lat = L->latitude * 3.14159265f / 180.0f;
+    H = (t - 12.0f) / 24.0f * 6.2831853f;
+    up = cosf(lat) * cosf(H);
+    east = -sinf(H);
+    north = -sinf(lat) * cosf(H);
+    dir = v3norm(v3make(-east, up, -north));
+    s->day = smoothstepf(-0.08f, 0.12f, dir.y);
+    sunset = 1.0f - smoothstepf(0.02f, 0.45f, dir.y);
+    m = 1.0f / ((dir.y > 0 ? dir.y : 0) + 0.025f);
+    trans = v3make(expf(-0.035f * m), expf(-0.07f * m), expf(-0.15f * m));
+    bk = 0.55f + 0.225f * (L->brightness < 0 ? 0 : (L->brightness > 6 ? 6 : L->brightness));
+    inten = 2.6f * bk;
+    amb = lin3(L->ambient);
+    oamb = lin3(L->outdoor_ambient);
+    if (s->day > 0.02f) {
+        s->sun_dir = dir;
+        s->sun_col = v3scale(trans, inten * s->day);
+    } else {
+        s->sun_dir = v3norm(v3make(east, -dir.y, north));
+        s->sun_col = v3make(0.05f, 0.065f, 0.11f);
+    }
+    zen = v3lerp(v3make(0.004f, 0.007f, 0.02f), v3make(0.05f, 0.17f, 0.60f), s->day);
+    hor = v3lerp(v3make(0.012f, 0.016f, 0.035f), v3lerp(v3make(0.55f, 0.66f, 0.82f), v3make(0.95f, 0.55f, 0.32f), sunset * 0.8f), s->day);
     if (L->has_atmo) {
         float hz = L->atmo_haze / 10.0f;
         if (hz < 0) hz = 0;
         if (hz > 1) hz = 1;
-        hor = v3lerp(hor, v3mul(hor, v3add(v3scale(L->atmo_color, 0.6f), v3make(0.4f, 0.4f, 0.4f))), 0.3f + hz * 0.5f);
+        hor = v3lerp(hor, v3mul(hor, v3add(v3scale(lin3(L->atmo_color), 0.6f), v3make(0.4f, 0.4f, 0.4f))), 0.15f + hz * 0.5f);
     }
     s->sky_zenith = zen;
     s->sky_horizon = hor;
-    s->amb_up = v3add(v3add(v3scale(L->ambient, 0.45f), v3scale(L->outdoor_ambient, 0.8f)), v3scale(zen, 0.45f * (s->day > 0.2f ? s->day : 0.2f)));
-    s->amb_down = v3add(v3add(v3scale(L->ambient, 0.45f), v3scale(L->outdoor_ambient, 0.35f)), v3scale(v3make(0.32f, 0.29f, 0.25f), 0.35f * s->day));
+    s->amb_up = v3add(v3scale(v3lerp(zen, hor, 0.35f), 0.9f), v3scale(v3add(amb, oamb), 0.3f));
+    s->amb_down = v3add(v3scale(v3make(0.30f, 0.27f, 0.22f), 0.22f * inten * s->day * (dir.y > 0 ? dir.y : 0) + 0.02f), v3scale(amb, 0.3f));
     s->fog_start = 0;
     s->fog_inv_range = 0;
-    s->fog_k = 0;
-    s->fog_max = 0;
+    s->fog_k = 1.0f / 5000.0f;
+    s->fog_max = 1.0f;
     s->fog_color = hor;
     if (L->has_atmo) {
         float d = L->atmo_density;
         if (d < 0) d = 0;
         if (d > 1) d = 1;
-        s->fog_k = d * 0.0022f;
-        s->fog_max = 0.92f;
-        s->fog_color = v3lerp(hor, v3mul(L->atmo_color, v3make(s->day * 0.8f + 0.2f, s->day * 0.8f + 0.2f, s->day * 0.8f + 0.2f)), 0.35f);
-    } else if (L->fog_end < 99999.0f && L->fog_end > L->fog_start) {
+        s->fog_k = d * 0.005f + 1.0f / 5000.0f;
+    }
+    if (L->fog_end < 99999.0f && L->fog_end > L->fog_start) {
         s->fog_start = L->fog_start;
         s->fog_inv_range = 1.0f / (L->fog_end - L->fog_start);
-        s->fog_max = 1.0f;
-        s->fog_color = L->fog_color;
+        s->fog_color = lin3(L->fog_color);
     }
+    s->exposure = powf(2.0f, L->exposure < -3 ? -3 : (L->exposure > 3 ? 3 : L->exposure));
     s->light_version++;
 }
 
@@ -241,6 +253,7 @@ VR_API vr_scene* vr_open(const char* path_utf8)
     if (n < 1) n = 1;
     s->pool = vr_pool_create(n);
     s->nthreads = vr_pool_threads(s->pool);
+    s->quality = 2;
     vr_compute_lighting(s);
     s->camera_part = vr_place_find_child(&s->place, s->workspace, "CameraPart");
     vr_update_parts(s);
@@ -563,6 +576,20 @@ VR_API int vr_load_avatar_mtl(vr_scene* s, const char* obj_path_utf8, const char
         return 0;
     }
     return install_avatar(s, &m, mats, nmat);
+}
+
+VR_API int vr_set_quality(vr_scene* s, int level)
+{
+    if (!s) {
+        vr_set_error("scene is null");
+        return 0;
+    }
+    if (level < 0 || level > 2) {
+        vr_set_error("quality level %d is invalid", level);
+        return 0;
+    }
+    s->quality = level;
+    return 1;
 }
 
 VR_API const char* vr_last_error(void)

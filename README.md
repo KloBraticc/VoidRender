@@ -6,7 +6,8 @@ VoidRender is a small C11 library that opens a Roblox binary place file (`.rbxl`
 
 - Binary place parser with LZ4 and zstd chunks, interleaved encodings and referents. Reads parts, mesh parts, wedges, corner wedges, trusses, spawn locations, models, folders, Lighting, Sky, Atmosphere and script sources. XML places are rejected with an error.
 - Tile based multithreaded rasterizer with a depth buffer, perspective correct shading, exact clipping, backface and frustum culling, SSE2 inner loops with a scalar fallback and a static geometry cache.
-- Lighting from `ClockTime`, ambient and outdoor ambient, distance and atmosphere fog, a sky gradient with a sun glow, per material tweaks, transparency blending, vertex contact AO and a blob shadow under the character.
+- Deferred per pixel lighting in linear space: a sun placed from `ClockTime` and `GeographicLatitude`, Lambert diffuse, Blinn Phong specular and sky reflections per material (plastic, smooth plastic, metal, wood, stone, grass, ice, glass, water, Neon), hemisphere ambient from `Ambient` and `OutdoorAmbient`.
+- Cascaded sun shadow maps with PCF soft edges plus a dedicated character shadow map, screen space ambient occlusion at half resolution, vertex contact AO, a procedural sky with a sun disc, distance and atmosphere fog toward the sky color, ACES filmic tone mapping, a vignette, dithering and FXAA. Glass and water blend with fresnel.
 - Camera taken from the Workspace part named `CameraPart` (position and look direction, 70 degree FOV). Without one the camera frames the map bounds.
 - A Luau subset interpreter that runs the place's scripts as coroutines, advanced by `vr_step`.
 - A character: either a loaded OBJ with a PNG texture, or a blocky six part figure. It is placed on a visible walkable surface facing the camera, can be dragged with the pointer, swings while held, then falls, bounces and settles upright when released.
@@ -22,6 +23,7 @@ void vr_step(vr_scene* s, double dt_seconds);
 int vr_render(vr_scene* s, unsigned int* bgra, int width, int height, int stride_bytes);
 int vr_load_avatar_obj(vr_scene* s, const char* obj_path_utf8, const char* texture_png_path_utf8);
 int vr_pointer(vr_scene* s, int kind, float x, float y, int width, int height);
+int vr_set_quality(vr_scene* s, int level);
 const char* vr_last_error(void);
 ```
 
@@ -29,6 +31,7 @@ const char* vr_last_error(void);
 - `vr_step` advances scripts, tweens and the character with a fixed internal timestep. A single call is capped at 0.25 seconds.
 - `vr_render` draws into a 32 bit BGRA buffer. `stride_bytes` must be at least `width * 4`. Sizes are limited to 4096 per side.
 - `vr_pointer` kinds: 0 down, 1 move, 2 up. Coordinates are in pixels of a `width` by `height` view. It returns 1 when the pointer is over the character or dragging it, otherwise 0.
+- `vr_set_quality` picks 0 (no AO or FXAA, smaller shadow maps), 1 or 2 (default, highest).
 - `vr_load_avatar_obj` loads an OBJ (v, vt, vn, f) and an optional non interlaced PNG texture. The model is scaled to character height.
 
 Set the environment variable `VOIDRENDER_LOG=1` to print log lines (script start, disable reasons, `print` output) to stderr.

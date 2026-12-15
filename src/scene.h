@@ -98,6 +98,13 @@ typedef struct vr_character {
     float home_yaw;
     double accum;
     int picked;
+    int hidden;
+    int thrown;
+    int touched;
+    double settle;
+    double retry;
+    v3 pick_eye;
+    v3 pick_fwd;
 } vr_character;
 
 typedef struct lvm lvm;
@@ -128,6 +135,8 @@ struct vr_scene {
     float fog_inv_range;
     float fog_k;
     float fog_max;
+    float exposure;
+    int quality;
     unsigned light_version;
     vr_pool* pool;
     int nthreads;

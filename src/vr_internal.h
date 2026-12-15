@@ -64,6 +64,8 @@ typedef struct vr_lighting {
     v3 outdoor_ambient;
     v3 fog_color;
     float clock_time;
+    float latitude;
+    float exposure;
     float fog_start;
     float fog_end;
     float brightness;

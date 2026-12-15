@@ -460,19 +460,12 @@ static void material_tweak(int material, v3* base, float* spec, float* emissive,
     (void)base;
 }
 
-static void light_vertex(const vr_scene* s, v3 n, v3 base, float ao, float mult, float emissive, float* out)
+static void light_vertex(v3 base, float ao, float mult, float* out)
 {
-    float ndl = v3dot(n, s->sun_dir);
-    float t = n.y * 0.5f + 0.5f;
-    v3 hemi = v3lerp(s->amb_down, s->amb_up, t);
-    v3 lit;
-    if (ndl < 0) ndl = 0;
-    lit = v3add(hemi, v3scale(s->sun_col, ndl));
-    lit = v3scale(lit, ao * mult);
-    if (emissive > 0) lit = v3make(1.35f, 1.35f, 1.35f);
-    out[0] = base.x * lit.x;
-    out[1] = base.y * lit.y;
-    out[2] = base.z * lit.z;
+    float k = sqrtf(ao * mult);
+    out[0] = powf(base.x > 0 ? base.x : 0, 1.1f) * k;
+    out[1] = powf(base.y > 0 ? base.y : 0, 1.1f) * k;
+    out[2] = powf(base.z > 0 ? base.z : 0, 1.1f) * k;
 }
 
 static void rebuild_part(vr_scene* s, vr_rpart* rp, const ogrid* grid)
@@ -555,10 +548,10 @@ static void rebuild_part(vr_scene* s, vr_rpart* rp, const ogrid* grid)
                 d = v3scale(v3norm(d), 0.7f);
                 if (grid_hit(s, grid, v3add(p, d), (int)(rp - s->parts))) hits++;
             }
-            ao = 1.0f - 0.16f * (float)hits;
-            if (ao < 0.5f) ao = 0.5f;
+            ao = 1.0f - 0.1f * (float)hits;
+            if (ao < 0.6f) ao = 0.6f;
         }
-        light_vertex(s, rp->wn[i], in->color, ao, mult, emissive, &rp->col[i * 3]);
+        light_vertex(in->color, emissive > 0 ? 1.0f : ao, mult, &rp->col[i * 3]);
     }
 }
 

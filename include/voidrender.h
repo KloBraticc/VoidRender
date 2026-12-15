@@ -24,6 +24,7 @@ VR_API int vr_render(vr_scene* s, unsigned int* bgra, int width, int height, int
 VR_API int vr_load_avatar_obj(vr_scene* s, const char* obj_path_utf8, const char* texture_png_path_utf8);
 VR_API int vr_load_avatar_mtl(vr_scene* s, const char* obj_path_utf8, const char* mtl_path_utf8);
 VR_API int vr_pointer(vr_scene* s, int kind, float x, float y, int width, int height);
+VR_API int vr_set_quality(vr_scene* s, int level);
 VR_API const char* vr_last_error(void);
 
 #ifdef __cplusplus

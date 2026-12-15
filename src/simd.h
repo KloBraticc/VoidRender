@@ -23,6 +23,7 @@ static inline f4 f4_load(const float* p) { return _mm_loadu_ps(p); }
 static inline void f4_store(float* p, f4 a) { _mm_storeu_ps(p, a); }
 static inline i4 f4_cmpgt(f4 a, f4 b) { return _mm_castps_si128(_mm_cmpgt_ps(a, b)); }
 static inline f4 f4_select(i4 m, f4 a, f4 b) { f4 fm = _mm_castsi128_ps(m); return _mm_or_ps(_mm_and_ps(fm, a), _mm_andnot_ps(fm, b)); }
+static inline f4 f4_sqrt(f4 a) { return _mm_sqrt_ps(a); }
 static inline f4 f4_rcp(f4 a) { f4 r = _mm_rcp_ps(a); return _mm_sub_ps(_mm_add_ps(r, r), _mm_mul_ps(_mm_mul_ps(r, r), a)); }
 static inline i4 i4_set1(int32_t a) { return _mm_set1_epi32(a); }
 static inline i4 i4_setr(int32_t a, int32_t b, int32_t c, int32_t d) { return _mm_setr_epi32(a, b, c, d); }
@@ -62,6 +63,7 @@ static inline f4 f4_load(const float* p) { f4 r; memcpy(r.v, p, 16); return r; }
 static inline void f4_store(float* p, f4 a) { memcpy(p, a.v, 16); }
 static inline i4 f4_cmpgt(f4 a, f4 b) { i4 r; int i; for (i = 0; i < 4; i++) r.v[i] = a.v[i] > b.v[i] ? -1 : 0; return r; }
 static inline f4 f4_select(i4 m, f4 a, f4 b) { f4 r; int i; for (i = 0; i < 4; i++) r.v[i] = m.v[i] ? a.v[i] : b.v[i]; return r; }
+static inline f4 f4_sqrt(f4 a) { f4 r; int i; for (i = 0; i < 4; i++) r.v[i] = sqrtf(a.v[i]); return r; }
 static inline f4 f4_rcp(f4 a) { f4 r; int i; for (i = 0; i < 4; i++) r.v[i] = 1.0f / a.v[i]; return r; }
 static inline i4 i4_set1(int32_t a) { i4 r; r.v[0] = r.v[1] = r.v[2] = r.v[3] = a; return r; }
 static inline i4 i4_setr(int32_t a, int32_t b, int32_t c, int32_t d) { i4 r; r.v[0] = a; r.v[1] = b; r.v[2] = c; r.v[3] = d; return r; }

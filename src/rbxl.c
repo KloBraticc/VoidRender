@@ -187,6 +187,8 @@ static void apply_lighting(vr_place* pl, vr_inst* in, const char* prop, int type
         else if (!strcmp(prop, "FogEnd")) L->fog_end = f;
         else if (!strcmp(prop, "FogStart")) L->fog_start = f;
         else if (!strcmp(prop, "Brightness")) L->brightness = f;
+        else if (!strcmp(prop, "GeographicLatitude")) L->latitude = f;
+        else if (!strcmp(prop, "ExposureCompensation")) L->exposure = f;
     } else if (type == 0x01) {
         const char* s = (const char*)val;
         if (!strcmp(prop, "TimeOfDay")) {
@@ -394,6 +396,7 @@ int vr_place_load(vr_place* pl, const unsigned char* data, size_t size)
     pl->lighting.outdoor_ambient = v3make(0.5f, 0.5f, 0.5f);
     pl->lighting.fog_color = v3make(0.75f, 0.75f, 0.75f);
     pl->lighting.clock_time = 14.0f;
+    pl->lighting.latitude = 41.733f;
     pl->lighting.fog_start = 0.0f;
     pl->lighting.fog_end = 100000.0f;
     pl->lighting.brightness = 2.0f;

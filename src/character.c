@@ -121,6 +121,9 @@ static void place_at(vr_scene* s, v3 feet)
     c->grounded = 1;
     c->ground_y = feet.y;
     c->roll = c->pitch = c->roll_v = c->pitch_v = 0;
+    c->thrown = 0;
+    c->pick_eye = s->cam.eye;
+    c->pick_fwd = s->cam.fwd;
 }
 
 int pick_character_spot(vr_scene* s)
@@ -253,7 +256,7 @@ static void fixed_step(vr_scene* s)
             if (ground_below(s, v3make(np.x, c->cur.pos.y - c->feet + 0.6f, np.z), &gy) && np.y - c->feet <= gy && c->vel.y <= 0) {
                 np.y = gy + c->feet;
                 c->ground_y = gy;
-                if (c->vel.y < -14.0f) {
+                if (c->thrown && c->vel.y < -14.0f) {
                     c->roll_v += c->vel.x * 0.02f;
                     c->pitch_v += -c->vel.y * 0.03f;
                     c->vel.y = -c->vel.y * 0.32f;
@@ -262,6 +265,7 @@ static void fixed_step(vr_scene* s)
                 } else {
                     c->vel = v3make(0, 0, 0);
                     c->grounded = 1;
+                    c->thrown = 0;
                 }
             }
             c->cur.pos = np;
@@ -291,6 +295,19 @@ void vr_char_step(vr_scene* s, double dt)
     vr_character* c = &s->ch;
     int n = 0;
     if (!c->present) return;
+    if (!c->touched && !c->dragging) {
+        int moved = v3len(v3sub(s->cam.eye, c->pick_eye)) > 0.5f || v3dot(s->cam.fwd, c->pick_fwd) < 0.999f;
+        c->settle += dt;
+        c->retry += dt;
+        if (moved || (c->retry >= 0.25 && (!c->grounded || (!c->picked && c->settle < 3.0)))) {
+            c->retry = 0;
+            pick_character_spot(s);
+            c->accum = 0;
+        }
+        c->hidden = !c->picked && c->settle < 3.0;
+    } else {
+        c->hidden = 0;
+    }
     c->accum += dt;
     while (c->accum >= CH_DT && n < 60) {
         fixed_step(s);
@@ -336,7 +353,7 @@ int vr_char_pointer(vr_scene* s, int kind, float x, float y, int w, int h)
     vr_character* c = &s->ch;
     v3 d, o = s->cam.eye;
     float t;
-    if (!c->present) return 0;
+    if (!c->present || c->hidden) return 0;
     d = vr_screen_ray(s, x, y, w, h);
     if (kind == 0) {
         float wt;
@@ -361,6 +378,8 @@ int vr_char_pointer(vr_scene* s, int kind, float x, float y, int w, int h)
             c->has_target = 1;
             c->dragging = 1;
             c->grounded = 0;
+            c->touched = 1;
+            c->hidden = 0;
         }
         return 1;
     }
@@ -381,6 +400,7 @@ int vr_char_pointer(vr_scene* s, int kind, float x, float y, int w, int h)
     if (c->dragging) {
         c->dragging = 0;
         c->grounded = 0;
+        c->thrown = 1;
         c->vel = c->gvel;
         if (v3len(c->vel) > 80.0f) c->vel = v3scale(v3norm(c->vel), 80.0f);
         return 1;
