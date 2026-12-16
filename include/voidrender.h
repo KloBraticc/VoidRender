@@ -1,6 +1,10 @@
 #ifndef VOIDRENDER_H
 #define VOIDRENDER_H
 
+#define VR_TIME_PLACE 0
+#define VR_TIME_LOCAL 1
+#define VR_TIME_CYCLE 2
+
 #if defined(_WIN32)
 #  if defined(VR_BUILD_DLL)
 #    define VR_API __declspec(dllexport)
@@ -25,6 +29,7 @@ VR_API int vr_load_avatar_obj(vr_scene* s, const char* obj_path_utf8, const char
 VR_API int vr_load_avatar_mtl(vr_scene* s, const char* obj_path_utf8, const char* mtl_path_utf8);
 VR_API int vr_pointer(vr_scene* s, int kind, float x, float y, int width, int height);
 VR_API int vr_set_quality(vr_scene* s, int level);
+VR_API int vr_set_time_mode(vr_scene* s, int mode, float speed);
 VR_API const char* vr_last_error(void);
 
 #ifdef __cplusplus

@@ -24,6 +24,7 @@ int vr_render(vr_scene* s, unsigned int* bgra, int width, int height, int stride
 int vr_load_avatar_obj(vr_scene* s, const char* obj_path_utf8, const char* texture_png_path_utf8);
 int vr_pointer(vr_scene* s, int kind, float x, float y, int width, int height);
 int vr_set_quality(vr_scene* s, int level);
+int vr_set_time_mode(vr_scene* s, int mode, float speed);
 const char* vr_last_error(void);
 ```
 
@@ -32,6 +33,7 @@ const char* vr_last_error(void);
 - `vr_render` draws into a 32 bit BGRA buffer. `stride_bytes` must be at least `width * 4`. Sizes are limited to 4096 per side.
 - `vr_pointer` kinds: 0 down, 1 move, 2 up. Coordinates are in pixels of a `width` by `height` view. It returns 1 when the pointer is over the character or dragging it, otherwise 0.
 - `vr_set_quality` picks 0 (no AO or FXAA, smaller shadow maps), 1 or 2 (default, highest).
+- `vr_set_time_mode` picks the day and night clock: `VR_TIME_PLACE` (0) uses the place ClockTime, `VR_TIME_LOCAL` (1, default) follows the local clock, `VR_TIME_CYCLE` (2) runs a cycle at `speed` times real time (60 when 0). Sun, twilight, stars, Milky Way and the moon with its real phase follow the time, and night keeps a readable exposure floor.
 - `vr_load_avatar_obj` loads an OBJ (v, vt, vn, f) and an optional non interlaced PNG texture. The model is scaled to character height.
 
 Set the environment variable `VOIDRENDER_LOG=1` to print log lines (script start, disable reasons, `print` output) to stderr.

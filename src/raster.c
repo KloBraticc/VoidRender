@@ -146,7 +146,9 @@ typedef struct rctx {
     float sky[SKY_N][3];
     unsigned light_ver;
     int light_init;
-    v3 L, sun, amb_up, amb_down, fogc, hor, zen, gnd;
+    v3 L, sun, amb_up, amb_down, fogc, hor, zen, gnd, tsun, moond;
+    float night, moon_phase, twk, starm[9];
+    unsigned char* tsky;
     float fog_start, fog_inv, fog_k, fog_max, exposure;
     float sun_cos;
     int quality, ssao_on, fxaa_on, pcf_on;
@@ -806,6 +808,74 @@ static void sky4(const rctx* R, f4 dy, float* r, float* g, float* b)
     f4_store(b, f4_add(f4_set1(R->hor.z), f4_mul(t, f4_select(above, f4_set1(R->zen.z - R->hor.z), f4_set1(R->gnd.z - R->hor.z)))));
 }
 
+static float smoothstepf(float a, float b, float x)
+{
+    float t = (x - a) / (b - a);
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    return t * t * (3 - 2 * t);
+}
+
+static uint32_t hash3i(int x, int y, int z)
+{
+    uint32_t h = (uint32_t)x * 0x8da6b343u ^ (uint32_t)y * 0xd8163841u ^ (uint32_t)z * 0xcb1ab31fu;
+    h ^= h >> 15;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12;
+    h *= 0x297a2d39u;
+    h ^= h >> 15;
+    return h;
+}
+
+static void night_sky(const rctx* R, v3 d, float* o)
+{
+    float fade = R->night * smoothstepf(-0.01f, 0.12f, d.y), cm, rm = 0.0085f;
+    if (d.y < -0.01f) return;
+    cm = v3dot(d, R->moond);
+    if (cm > cosf(rm) && R->moond.y > -0.01f) {
+        v3 q = v3scale(v3sub(d, v3scale(R->moond, cm)), 1.0f / sinf(rm));
+        float r2 = v3dot(q, q), zc, lit, b, vis = 0.35f + 0.65f * R->night;
+        v3 n;
+        if (r2 > 1.0f) r2 = 1.0f;
+        zc = sqrtf(1.0f - r2);
+        n = v3sub(q, v3scale(R->moond, zc));
+        lit = v3dot(n, R->tsun);
+        b = lit > 0.0f ? 0.9f + 0.1f * zc : 0.025f;
+        b *= 0.85f + 0.15f * vnoise(v3scale(n, 3.0f));
+        o[0] += (0.95f * b * 1.6f - o[0]) * vis;
+        o[1] += (0.93f * b * 1.6f - o[1]) * vis;
+        o[2] += (0.86f * b * 1.6f - o[2]) * vis;
+        return;
+    }
+    if (fade <= 0.001f) return;
+    {
+        const float* M = R->starm;
+        v3 r = v3make(M[0] * d.x + M[1] * d.y + M[2] * d.z, M[3] * d.x + M[4] * d.y + M[5] * d.z, M[6] * d.x + M[7] * d.y + M[8] * d.z);
+        const float K = 140.0f;
+        int cx = (int)floorf(r.x * K), cy = (int)floorf(r.y * K), cz = (int)floorf(r.z * K);
+        uint32_t h = hash3i(cx, cy, cz);
+        float band = v3dot(r, v3make(0.46f, 0.62f, 0.64f)), mw;
+        mw = expf(-band * band * 30.0f) * (0.35f + 0.65f * vnoise(v3scale(r, 7.0f))) * 0.022f * fade;
+        o[0] += mw * 0.85f;
+        o[1] += mw * 0.88f;
+        o[2] += mw;
+        if ((h & 255u) < 24u) {
+            v3 sp = v3norm(v3make(((float)cx + 0.25f + 0.5f * (float)((h >> 8) & 255u) / 255.0f) / K, ((float)cy + 0.25f + 0.5f * (float)((h >> 16) & 255u) / 255.0f) / K, ((float)cz + 0.25f + 0.5f * (float)(h >> 24) / 255.0f) / K));
+            float ang = sqrtf(fmaxf(0.0f, 2.0f - 2.0f * v3dot(r, sp))) * R->focal;
+            if (ang < 1.1f) {
+                float u = (float)((h >> 3) & 31u) / 31.0f, b, tw;
+                u = u * u;
+                b = (0.18f + 5.0f * u * u * u) * fade;
+                tw = 1.0f + 0.12f * sinf(R->twk + (float)(h & 1023u));
+                b *= tw * (1.1f - ang);
+                o[0] += b * (0.9f + 0.2f * (float)(h & 7u) / 7.0f);
+                o[1] += b * 0.95f;
+                o[2] += b * (1.1f - 0.2f * (float)(h & 7u) / 7.0f);
+            }
+        }
+    }
+}
+
 static void build_sky(rctx* R)
 {
     const vr_scene* s = R->s;
@@ -831,6 +901,24 @@ static void build_sky(rctx* R)
     R->zen = s->sky_zenith;
     R->gnd = ground;
     R->sun = s->sun_col;
+    R->tsun = s->true_sun;
+    R->moond = s->moon_dir;
+    R->night = s->night;
+    R->moon_phase = s->moon_phase;
+    {
+        float ca = cosf(s->star_rot), sa = sinf(s->star_rot), la = s->place.lighting.latitude * 3.14159265f / 180.0f;
+        v3 a = v3make(0.0f, sinf(la), -cosf(la));
+        float t1 = 1.0f - ca;
+        R->starm[0] = ca + a.x * a.x * t1;
+        R->starm[1] = a.x * a.y * t1 - a.z * sa;
+        R->starm[2] = a.x * a.z * t1 + a.y * sa;
+        R->starm[3] = a.y * a.x * t1 + a.z * sa;
+        R->starm[4] = ca + a.y * a.y * t1;
+        R->starm[5] = a.y * a.z * t1 - a.x * sa;
+        R->starm[6] = a.z * a.x * t1 - a.y * sa;
+        R->starm[7] = a.z * a.y * t1 + a.x * sa;
+        R->starm[8] = ca + a.z * a.z * t1;
+    }
     R->amb_up = s->amb_up;
     R->amb_down = s->amb_down;
     R->fogc = s->fog_color;
@@ -1110,6 +1198,19 @@ static void gb_tile(rctx* R, int index)
             hh = hmix(hh, R->gn + o, n);
         }
         R->ghash[index] = hh;
+        {
+            int any = 0;
+            for (y = y0; y <= y1 && !any; y++) {
+                const float* zr = R->zb + (size_t)y * (size_t)R->w;
+                int xx;
+                for (xx = x0; xx <= x1; xx++)
+                    if (!(zr[xx] > 0.0f)) {
+                        any = 1;
+                        break;
+                    }
+            }
+            R->tsky[index] = (unsigned char)any;
+        }
     }
 }
 
@@ -1543,6 +1644,7 @@ static void stage_light(void* ctx, int index)
     if (y1 > R->h - 1) y1 = R->h - 1;
     {
         uint64_t hh = R->ghash[index] ^ R->gsig;
+        if (R->tsky[index] && R->night > 0.01f) hh ^= (uint64_t)(int64_t)(R->twk * 1000.0f) * 0x9e3779b97f4a7c15ULL;
         if (R->ssao_on) {
             int ay;
             for (ay = y0 >> AO_SHIFT; ay <= (y1 >> AO_SHIFT); ay++)
@@ -1588,8 +1690,18 @@ static void stage_light(void* ctx, int index)
                     o[0][lane] = sr[lane];
                     o[1][lane] = sg[lane];
                     o[2][lane] = sb[lane];
-                    cs = dxa[lane] * R->L.x + dyl[lane] * R->L.y + dza[lane] * R->L.z;
-                    if (cs > cos_out && s->day > 0.02f) {
+                    if (R->night > 0.0f || R->moond.y > 0.0f) {
+                        float c3[3];
+                        c3[0] = o[0][lane];
+                        c3[1] = o[1][lane];
+                        c3[2] = o[2][lane];
+                        night_sky(R, v3make(dxa[lane], dyl[lane], dza[lane]), c3);
+                        o[0][lane] = c3[0];
+                        o[1][lane] = c3[1];
+                        o[2][lane] = c3[2];
+                    }
+                    cs = dxa[lane] * R->tsun.x + dyl[lane] * R->tsun.y + dza[lane] * R->tsun.z;
+                    if (cs > cos_out && R->tsun.y > -0.03f) {
                         float kk = (cs - cos_out) / (cos_in - cos_out);
                         if (kk > 1) kk = 1;
                         o[0][lane] += (R->sun.x * 2.0f + 1.0f - o[0][lane]) * kk;
@@ -2058,6 +2170,7 @@ void vr_raster_free(vr_scene* s)
         free(R->ghash);
         free(R->thash);
         free(R->tdirty);
+        free(R->tsky);
         free(R->ao);
         free(R->aot);
         free(R->soup);
@@ -2113,11 +2226,13 @@ static int ensure_buffers(rctx* R)
         free(R->ghash);
         free(R->thash);
         free(R->tdirty);
+        free(R->tsky);
         R->ghash = (uint64_t*)calloc((size_t)R->ntiles, sizeof(uint64_t));
         R->thash = (uint64_t*)calloc((size_t)R->ntiles, sizeof(uint64_t));
         R->tdirty = (unsigned char*)calloc((size_t)R->ntiles, 1);
+        R->tsky = (unsigned char*)calloc((size_t)R->ntiles, 1);
         R->cache_ok = R->fx_ok = 0;
-        if (!R->ghash || !R->thash || !R->tdirty) {
+        if (!R->ghash || !R->thash || !R->tdirty || !R->tsky) {
             R->tcap = 0;
             return 0;
         }
@@ -2171,6 +2286,7 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
     R->hw = (float)w * 0.5f;
     R->hh = (float)h * 0.5f;
     if (!R->light_init || R->light_ver != s->light_version) build_sky(R);
+    R->twk = (float)floor(s->time * 3.0) * 1.7f;
     ssao_init();
     hwf = R->hw;
     hhf = R->hh;

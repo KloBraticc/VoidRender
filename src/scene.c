@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 const char* vr_get_error_text(void);
 static void free_mats(vr_tex* mats, int n);
@@ -20,46 +21,129 @@ static v3 lin3(v3 c)
     return v3make(powf(c.x > 0 ? c.x : 0, 2.2f), powf(c.y > 0 ? c.y : 0, 2.2f), powf(c.z > 0 ? c.z : 0, 2.2f));
 }
 
-void vr_compute_lighting(vr_scene* s)
+static v3 sky_dir(float hour, float lat)
+{
+    float H = (hour - 12.0f) / 24.0f * 6.2831853f;
+    float up = cosf(lat) * cosf(H), east = -sinf(H), north = -sinf(lat) * cosf(H);
+    return v3norm(v3make(-east, up, -north));
+}
+
+static v3 key3(float e, const float* ke, const v3* kc, int n)
+{
+    int i;
+    if (e >= ke[0]) return kc[0];
+    for (i = 1; i < n; i++)
+        if (e >= ke[i]) return v3lerp(kc[i], kc[i - 1], smoothstepf(ke[i], ke[i - 1], e));
+    return kc[n - 1];
+}
+
+static float local_hour(void)
+{
+    time_t now = time(NULL);
+    struct tm lt;
+#ifdef _WIN32
+    if (localtime_s(&lt, &now) != 0) return 14.0f;
+#else
+    if (!localtime_r(&now, &lt)) return 14.0f;
+#endif
+    return (float)lt.tm_hour + (float)lt.tm_min / 60.0f + (float)lt.tm_sec / 3600.0f;
+}
+
+static float moon_phase_now(void)
+{
+    double d = ((double)time(NULL) - 947182440.0) / 86400.0 / 29.530588853;
+    d -= floor(d);
+    return (float)d;
+}
+
+static float hour_diff(float a, float b)
+{
+    float d = fmodf(a - b + 36.0f, 24.0f) - 12.0f;
+    return d;
+}
+
+void vr_time_tick(vr_scene* s, double dt)
 {
     const vr_lighting* L = &s->place.lighting;
-    float t = L->clock_time, lat, H, up, east, north, sunset, m, inten, bk;
-    v3 dir, trans, zen, hor, amb, oamb;
+    float target, d;
+    if (s->time_mode == VR_TIME_PLACE) {
+        target = L->clock_time;
+    } else if (s->time_mode == VR_TIME_LOCAL) {
+        target = local_hour();
+    } else {
+        s->cycle_hour = fmod(s->cycle_hour + dt * (double)s->time_speed / 3600.0, 24.0);
+        target = (float)s->cycle_hour;
+    }
+    target = fmodf(target, 24.0f);
+    if (target < 0) target += 24.0f;
+    if (!s->time_init) {
+        s->cur_hour = target;
+        s->time_init = 1;
+    } else {
+        d = hour_diff(target, s->cur_hour);
+        if (fabsf(d) > 0.25f) {
+            float k = (float)dt * 1.2f;
+            if (k > 1) k = 1;
+            d *= k;
+            if (fabsf(d) < 0.01f) d = d < 0 ? -0.01f : 0.01f;
+        }
+        s->cur_hour = fmodf(s->cur_hour + d + 24.0f, 24.0f);
+    }
+    if (s->time_mode != VR_TIME_PLACE && fabsf(hour_diff(s->cur_hour, s->lit_hour)) >= 1.0f / 60.0f) vr_compute_lighting(s);
+}
+
+void vr_compute_lighting(vr_scene* s)
+{
+    static const float ke[5] = { 0.30f, 0.03f, -0.07f, -0.18f, -0.30f };
+    static const v3 kz[5] = { { 0.05f, 0.17f, 0.60f }, { 0.07f, 0.13f, 0.38f }, { 0.03f, 0.045f, 0.13f }, { 0.010f, 0.016f, 0.045f }, { 0.006f, 0.010f, 0.030f } };
+    static const v3 kh[5] = { { 0.55f, 0.66f, 0.82f }, { 0.95f, 0.52f, 0.28f }, { 0.36f, 0.20f, 0.24f }, { 0.04f, 0.045f, 0.085f }, { 0.020f, 0.028f, 0.055f } };
+    const vr_lighting* L = &s->place.lighting;
+    float t = s->time_mode == VR_TIME_PLACE || !s->time_init ? L->clock_time : s->cur_hour, lat, m, inten, bk, e, moonup, moonlit, sunk, moonk;
+    v3 dir, mdir, trans, zen, hor, amb, oamb, floor_amb;
     t = fmodf(t, 24.0f);
     if (t < 0) t += 24.0f;
+    s->cur_hour = t;
+    s->lit_hour = t;
     lat = L->latitude * 3.14159265f / 180.0f;
-    H = (t - 12.0f) / 24.0f * 6.2831853f;
-    up = cosf(lat) * cosf(H);
-    east = -sinf(H);
-    north = -sinf(lat) * cosf(H);
-    dir = v3norm(v3make(-east, up, -north));
-    s->day = smoothstepf(-0.08f, 0.12f, dir.y);
-    sunset = 1.0f - smoothstepf(0.02f, 0.45f, dir.y);
-    m = 1.0f / ((dir.y > 0 ? dir.y : 0) + 0.025f);
+    dir = sky_dir(t, lat);
+    e = dir.y;
+    s->moon_phase = moon_phase_now();
+    mdir = sky_dir(t - s->moon_phase * 24.8f, lat + 0.09f);
+    s->true_sun = dir;
+    s->moon_dir = mdir;
+    s->star_rot = t / 24.0f * 6.2831853f;
+    s->day = smoothstepf(-0.08f, 0.12f, e);
+    s->night = 1.0f - smoothstepf(-0.20f, -0.02f, e);
+    m = 1.0f / ((e > 0 ? e : 0) + 0.025f);
     trans = v3make(expf(-0.035f * m), expf(-0.07f * m), expf(-0.15f * m));
     bk = 0.55f + 0.225f * (L->brightness < 0 ? 0 : (L->brightness > 6 ? 6 : L->brightness));
     inten = 2.6f * bk;
     amb = lin3(L->ambient);
     oamb = lin3(L->outdoor_ambient);
-    if (s->day > 0.02f) {
-        s->sun_dir = dir;
-        s->sun_col = v3scale(trans, inten * s->day);
+    sunk = smoothstepf(-0.03f, 0.10f, e);
+    moonup = smoothstepf(0.0f, 0.12f, mdir.y);
+    moonlit = 0.5f - 0.5f * cosf(s->moon_phase * 6.2831853f);
+    moonk = (1.0f - smoothstepf(-0.12f, -0.03f, e)) * moonup * (0.25f + 0.75f * moonlit);
+    if (e > -0.03f) {
+        s->sun_dir = dir.y < 0.02f ? v3norm(v3make(dir.x, 0.02f, dir.z)) : dir;
+        s->sun_col = v3scale(trans, inten * sunk);
     } else {
-        s->sun_dir = v3norm(v3make(east, -dir.y, north));
-        s->sun_col = v3make(0.05f, 0.065f, 0.11f);
+        s->sun_dir = mdir.y < 0.05f ? v3norm(v3make(mdir.x, 0.05f, mdir.z)) : mdir;
+        s->sun_col = v3scale(v3make(0.55f, 0.65f, 0.95f), 0.42f * moonk);
     }
-    zen = v3lerp(v3make(0.004f, 0.007f, 0.02f), v3make(0.05f, 0.17f, 0.60f), s->day);
-    hor = v3lerp(v3make(0.012f, 0.016f, 0.035f), v3lerp(v3make(0.55f, 0.66f, 0.82f), v3make(0.95f, 0.55f, 0.32f), sunset * 0.8f), s->day);
+    zen = key3(e, ke, kz, 5);
+    hor = key3(e, ke, kh, 5);
     if (L->has_atmo) {
         float hz = L->atmo_haze / 10.0f;
         if (hz < 0) hz = 0;
         if (hz > 1) hz = 1;
-        hor = v3lerp(hor, v3mul(hor, v3add(v3scale(lin3(L->atmo_color), 0.6f), v3make(0.4f, 0.4f, 0.4f))), 0.15f + hz * 0.5f);
+        hor = v3lerp(hor, v3mul(hor, v3add(v3scale(lin3(L->atmo_color), 0.6f), v3make(0.4f, 0.4f, 0.4f))), (0.15f + hz * 0.5f) * s->day);
     }
     s->sky_zenith = zen;
     s->sky_horizon = hor;
-    s->amb_up = v3add(v3scale(v3lerp(zen, hor, 0.35f), 0.9f), v3scale(v3add(amb, oamb), 0.3f));
-    s->amb_down = v3add(v3scale(v3make(0.30f, 0.27f, 0.22f), 0.22f * inten * s->day * (dir.y > 0 ? dir.y : 0) + 0.02f), v3scale(amb, 0.3f));
+    floor_amb = v3scale(v3make(0.045f, 0.055f, 0.085f), s->night);
+    s->amb_up = v3add(v3add(v3scale(v3lerp(zen, hor, 0.35f), 0.9f), v3scale(v3add(amb, oamb), 0.3f)), floor_amb);
+    s->amb_down = v3add(v3add(v3scale(v3make(0.30f, 0.27f, 0.22f), 0.22f * inten * s->day * (e > 0 ? e : 0) + 0.02f), v3scale(amb, 0.3f)), v3scale(floor_amb, 0.5f));
     s->fog_start = 0;
     s->fog_inv_range = 0;
     s->fog_k = 1.0f / 5000.0f;
@@ -74,9 +158,9 @@ void vr_compute_lighting(vr_scene* s)
     if (L->fog_end < 99999.0f && L->fog_end > L->fog_start) {
         s->fog_start = L->fog_start;
         s->fog_inv_range = 1.0f / (L->fog_end - L->fog_start);
-        s->fog_color = lin3(L->fog_color);
+        s->fog_color = v3lerp(lin3(L->fog_color), hor, s->night * 0.85f);
     }
-    s->exposure = powf(2.0f, L->exposure < -3 ? -3 : (L->exposure > 3 ? 3 : L->exposure));
+    s->exposure = powf(2.0f, L->exposure < -3 ? -3 : (L->exposure > 3 ? 3 : L->exposure)) * (1.0f + 1.6f * s->night);
     s->light_version++;
 }
 
@@ -254,6 +338,9 @@ VR_API vr_scene* vr_open(const char* path_utf8)
     s->pool = vr_pool_create(n);
     s->nthreads = vr_pool_threads(s->pool);
     s->quality = 2;
+    s->time_mode = VR_TIME_LOCAL;
+    s->time_speed = 60.0f;
+    s->cycle_hour = s->place.lighting.clock_time;
     vr_compute_lighting(s);
     s->camera_part = vr_place_find_child(&s->place, s->workspace, "CameraPart");
     vr_update_parts(s);
@@ -281,6 +368,7 @@ VR_API void vr_step(vr_scene* s, double dt_seconds)
     if (!(dt_seconds >= 0.0) || dt_seconds > 1e6) dt_seconds = 0.0;
     if (dt_seconds > 0.25) dt_seconds = 0.25;
     s->time += dt_seconds;
+    vr_time_tick(s, dt_seconds);
     if (s->vm) lvm_step(s->vm, dt_seconds);
     vr_update_camera(s);
     vr_update_parts(s);
@@ -595,4 +683,24 @@ VR_API int vr_set_quality(vr_scene* s, int level)
 VR_API const char* vr_last_error(void)
 {
     return vr_get_error_text();
+}
+
+VR_API int vr_set_time_mode(vr_scene* s, int mode, float speed)
+{
+    if (!s) {
+        vr_set_error("scene is null");
+        return 0;
+    }
+    if (mode < VR_TIME_PLACE || mode > VR_TIME_CYCLE) {
+        vr_set_error("time mode %d is invalid", mode);
+        return 0;
+    }
+    if (mode == VR_TIME_CYCLE) {
+        if (!(speed > 0.0f) || speed > 86400.0f) speed = 60.0f;
+        if (s->time_mode != VR_TIME_CYCLE) s->cycle_hour = s->cur_hour;
+        s->time_speed = speed;
+    }
+    s->time_mode = mode;
+    if (mode == VR_TIME_PLACE) vr_compute_lighting(s);
+    return 1;
 }
