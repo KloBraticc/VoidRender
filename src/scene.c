@@ -688,6 +688,21 @@ VR_API const char* vr_last_error(void)
     return vr_get_error_text();
 }
 
+VR_API int vr_set_time_of_day(vr_scene* s, float hour)
+{
+    if (!s) {
+        vr_set_error("scene is null");
+        return 0;
+    }
+    hour = fmodf(hour, 24.0f);
+    if (hour < 0) hour += 24.0f;
+    s->cycle_hour = hour;
+    s->cur_hour = hour;
+    s->time_init = 1;
+    vr_compute_lighting(s);
+    return 1;
+}
+
 VR_API int vr_set_time_mode(vr_scene* s, int mode, float speed)
 {
     if (!s) {
