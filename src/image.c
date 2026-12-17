@@ -402,7 +402,7 @@ int vr_load_obj(const char* path, vr_mesh* m)
     int nkeys = 0, keycap = 0;
     int* table = NULL;
     int tcap = 0;
-    int capv = 0, capi = 0, ok = 0, cur = -1;
+    int capv = 0, capi = 0, ok = 0, cur = -1, curg = -1;
     memset(m, 0, sizeof(*m));
     if (!text) {
         vr_set_error("could not read avatar OBJ file");
@@ -456,6 +456,19 @@ int vr_load_obj(const char* path, vr_mesh* m)
             tc[nt * 2] = u;
             tc[nt * 2 + 1] = v;
             nt++;
+        } else if ((p[0] == 'g' || p[0] == 'o') && (p[1] == ' ' || p[1] == '\t')) {
+            const char* n = skip_ws(p + 2);
+            size_t len = strcspn(n, " \t\r");
+            char** ng = (char**)vr_realloc_array(m->grps, (size_t)m->ngrp + 1, sizeof(char*));
+            char* copy;
+            if (!ng) goto fail;
+            m->grps = ng;
+            copy = (char*)malloc(len + 1);
+            if (!copy) goto fail;
+            memcpy(copy, n, len);
+            copy[len] = 0;
+            m->grps[m->ngrp] = copy;
+            curg = m->ngrp++;
         } else if (!strncmp(p, "usemtl", 6) && (p[6] == ' ' || p[6] == '\t')) {
             const char* n = skip_ws(p + 6);
             size_t len = strcspn(n, " \t\r");
@@ -534,6 +547,11 @@ int vr_load_obj(const char* path, vr_mesh* m)
                         c = (float*)vr_realloc_array(m->uv, (size_t)ncv * 2, sizeof(float));
                         if (!c) goto fail;
                         m->uv = c;
+                        {
+                            int* gg = (int*)vr_realloc_array(m->vgrp, (size_t)ncv, sizeof(int));
+                            if (!gg) goto fail;
+                            m->vgrp = gg;
+                        }
                         capv = ncv;
                     }
                     k = m->nv++;
@@ -541,6 +559,7 @@ int vr_load_obj(const char* path, vr_mesh* m)
                     m->n[k] = ni >= 0 ? nrm[ni] : v3make(0, 0, 0);
                     m->uv[k * 2] = ti >= 0 ? tc[ti * 2] : 0;
                     m->uv[k * 2 + 1] = ti >= 0 ? tc[ti * 2 + 1] : 0;
+                    m->vgrp[k] = curg;
                     keys[nkeys].v = vi;
                     keys[nkeys].t = ti;
                     keys[nkeys].n = ni;

@@ -22,6 +22,9 @@ typedef struct vr_mesh {
     int* tmat;
     char** mats;
     int nmat;
+    int* vgrp;
+    char** grps;
+    int ngrp;
 } vr_mesh;
 
 typedef struct vr_rpart {
@@ -61,6 +64,33 @@ typedef struct vr_charstate {
     float tilt_x;
     float tilt_z;
 } vr_charstate;
+
+#define VR_MAX_BONES 16
+
+typedef struct vr_track {
+    int n;
+    float* t;
+    cfr* cf;
+    unsigned char* style;
+    unsigned char* dir;
+} vr_track;
+
+typedef struct vr_rig {
+    int nb;
+    int r6;
+    int parent[VR_MAX_BONES];
+    v3 pivot[VR_MAX_BONES];
+    float rc[VR_MAX_BONES][9];
+    const char* name[VR_MAX_BONES];
+    int* vbone;
+    vr_track tracks[VR_MAX_BONES];
+    float length;
+    int animated;
+    float unit;
+    double clock;
+    v3* ap;
+    v3* an;
+} vr_rig;
 
 typedef struct vr_character {
     int present;
@@ -105,6 +135,7 @@ typedef struct vr_character {
     double retry;
     v3 pick_eye;
     v3 pick_fwd;
+    vr_rig rig;
 } vr_character;
 
 typedef struct lvm lvm;
@@ -169,6 +200,10 @@ void vr_update_parts(vr_scene* s);
 void vr_compute_lighting(vr_scene* s);
 void vr_time_tick(vr_scene* s, double dt);
 void vr_update_camera(vr_scene* s);
+void vr_rig_build(vr_scene* s, float unit);
+void vr_rig_free(vr_rig* r);
+int vr_rig_load_animation(vr_scene* s, const char* path);
+void vr_rig_step(vr_scene* s, double dt);
 int vr_raycast(const vr_scene* s, v3 o, v3 d, float maxt, int mode, float* out_t, v3* out_n, int* out_part);
 int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride);
 void vr_raster_free(vr_scene* s);

@@ -281,6 +281,7 @@ static void scene_free(vr_scene* s)
     free(s->order);
     free(s->order_key);
     for (i = 0; i < TPL_COUNT; i++) vr_mesh_free(&s->tpl[i]);
+    vr_rig_free(&s->ch.rig);
     vr_mesh_free(&s->ch.avatar);
     free(s->ch.avatar_tex.px);
     free_mats(s->ch.avatar_mats, s->ch.avatar_nmat);
@@ -467,6 +468,7 @@ static int install_avatar(vr_scene* s, vr_mesh* m, vr_tex* mats, int nmat)
         p.y -= s->ch.feet;
         m->p[i] = p;
     }
+    vr_rig_free(&s->ch.rig);
     vr_mesh_free(&s->ch.avatar);
     free(s->ch.avatar_tex.px);
     memset(&s->ch.avatar_tex, 0, sizeof(s->ch.avatar_tex));
@@ -476,6 +478,7 @@ static int install_avatar(vr_scene* s, vr_mesh* m, vr_tex* mats, int nmat)
     s->ch.avatar_nmat = nmat;
     s->ch.has_avatar = 1;
     s->ch.half = v3make(fmaxf(1.0f, (mx.x - mn.x) * sc * 0.5f), 2.6f, fmaxf(0.5f, (mx.z - mn.z) * sc * 0.5f));
+    vr_rig_build(s, sc);
     return 1;
 }
 
@@ -726,4 +729,17 @@ VR_API int vr_set_time_mode(vr_scene* s, int mode, float speed)
     s->time_mode = mode;
     if (mode == VR_TIME_PLACE) vr_compute_lighting(s);
     return 1;
+}
+
+VR_API int vr_load_avatar_animation(vr_scene* s, const char* path_utf8)
+{
+    if (!s) {
+        vr_set_error("scene is null");
+        return 0;
+    }
+    if (!path_utf8 || !*path_utf8) {
+        vr_set_error("animation path is null");
+        return 0;
+    }
+    return vr_rig_load_animation(s, path_utf8);
 }

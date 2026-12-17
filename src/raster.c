@@ -553,13 +553,16 @@ static void emit_character(rctx* R)
         int textured = s->ch.avatar_mats && s->ch.avatar_nmat > 0;
         const vr_tex* tx = textured ? &s->ch.avatar_mats[0] : NULL;
         float base = textured ? 1.0f : 0.9f;
+        int anim = s->ch.rig.animated && s->ch.rig.ap;
+        const v3* P = anim ? s->ch.rig.ap : m->p;
+        const v3* N = anim ? s->ch.rig.an : m->n;
         cvert* cv;
         if (!chunk_reserve(ch, m->nv)) return;
         if (!soup_reserve(&R->csoup, &R->csoup_cap, (size_t)m->ntri * 3)) return;
         cv = (cvert*)ch->clip;
         for (i = 0; i < m->nv; i++) {
-            v3 wp = cf_point(&root, m->p[i]);
-            v3 wn = m->n ? v3norm(cf_rotate(&root, m->n[i])) : v3make(0, 1, 0);
+            v3 wp = cf_point(&root, P[i]);
+            v3 wn = N ? v3norm(cf_rotate(&root, N[i])) : v3make(0, 1, 0);
             to_clip(R, wp, &cv[i]);
             cv[i].a[0] = cv[i].a[1] = cv[i].a[2] = base;
             cv[i].a[3] = m->uv ? m->uv[i * 2] : 0;
@@ -578,7 +581,7 @@ static void emit_character(rctx* R)
             R->csoup[R->csoup_n++] = c;
             if (v3dot(fn, v3sub(a, s->cam.eye)) >= 0) continue;
             if (textured && m->tmat && m->tmat[i] >= 0 && m->tmat[i] < s->ch.avatar_nmat) tx = &s->ch.avatar_mats[m->tmat[i]];
-            emit_tri(R, &ch->op, &cv[id[0]], &cv[id[1]], &cv[id[2]], (tx ? TF_TEX : 0) | TF_FLAT | (m->n ? 0 : TF_FLATN), M_AVATAR, 1.0f, tx, fn);
+            emit_tri(R, &ch->op, &cv[id[0]], &cv[id[1]], &cv[id[2]], (tx ? TF_TEX : 0) | TF_FLAT | (N ? 0 : TF_FLATN), M_AVATAR, 1.0f, tx, fn);
         }
         return;
     }

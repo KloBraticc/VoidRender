@@ -57,6 +57,11 @@ typedef struct vr_inst {
     int mesh_type;
     int disabled;
     int brickcolor;
+    float time_val;
+    float weight;
+    int has_weight;
+    int ease_style;
+    int ease_dir;
 } vr_inst;
 
 typedef struct vr_lighting {

@@ -30,6 +30,7 @@ VR_API int vr_load_avatar_mtl(vr_scene* s, const char* obj_path_utf8, const char
 VR_API int vr_pointer(vr_scene* s, int kind, float x, float y, int width, int height);
 VR_API int vr_set_quality(vr_scene* s, int level);
 VR_API int vr_set_time_mode(vr_scene* s, int mode, float speed);
+VR_API int vr_load_avatar_animation(vr_scene* s, const char* path_utf8);
 VR_API int vr_set_time_of_day(vr_scene* s, float hour);
 VR_API const char* vr_last_error(void);
 

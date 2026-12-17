@@ -261,6 +261,11 @@ static int parse_prop(vr_place* pl, rd* r, rclass* classes, int nclasses, char**
                 vr_inst* in = &pl->inst[c->idx[i]];
                 float f = rbxfloat(tmp[i]);
                 if (!strcmp(prop, "Transparency")) in->transparency = f;
+                else if (!strcmp(prop, "Time")) in->time_val = f;
+                else if (!strcmp(prop, "Weight")) {
+                    in->weight = f;
+                    in->has_weight = 1;
+                }
                 else if (in->kind == VK_LIGHTING || !strcmp(in->cls, "Atmosphere")) apply_lighting(pl, in, prop, 4, &f);
             }
         }
@@ -336,6 +341,8 @@ static int parse_prop(vr_place* pl, rd* r, rclass* classes, int nclasses, char**
             for (i = 0; i < n; i++) {
                 vr_inst* in = &pl->inst[c->idx[i]];
                 if (!strcmp(prop, "Material")) in->material = (int)tmp[i];
+                else if (!strcmp(prop, "EasingStyle")) in->ease_style = (int)tmp[i];
+                else if (!strcmp(prop, "EasingDirection")) in->ease_dir = (int)tmp[i];
                 else if (!strcmp(prop, "MeshType") && in->kind == VK_MESH) in->mesh_type = (int)tmp[i];
                 else if (ieq(prop, "shape") && in->kind == VK_PART && !strcmp(in->cls, "Part")) {
                     switch (tmp[i]) {
