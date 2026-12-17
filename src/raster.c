@@ -162,7 +162,9 @@ typedef struct rctx {
     unsigned char* tsky;
     float fog_start, fog_inv, fog_k, fog_max, exposure;
     float sun_cos;
-    int quality, ssao_on, fxaa_on, pcf_on;
+    int quality, ssao_on, fxaa_on, pcf_on, shadows_on, spec_on;
+    float tex_mul, grass_mul, draw_dist;
+    unsigned opt_seen;
     int rows_per_job;
 } rctx;
 
@@ -941,6 +943,26 @@ static void build_sky(rctx* R)
     R->fog_k = s->fog_k;
     R->fog_max = s->fog_max;
     R->exposure = s->exposure > 0 ? s->exposure : 1.0f;
+    if (!s->opt_fog) {
+        R->fog_inv = 0;
+        R->fog_max = 0;
+    }
+    if (s->opt_gray_sky) {
+        v3* g[4];
+        int k;
+        g[0] = &R->hor;
+        g[1] = &R->zen;
+        g[2] = &R->gnd;
+        g[3] = &R->fogc;
+        for (k = 0; k < 4; k++) {
+            float y = (g[k]->x * 0.2126f + g[k]->y * 0.7152f + g[k]->z * 0.0722f) * 0.85f;
+            *g[k] = v3make(y, y, y);
+        }
+        for (i = 0; i < SKY_N; i++) {
+            float y = (R->sky[i][0] * 0.2126f + R->sky[i][1] * 0.7152f + R->sky[i][2] * 0.0722f) * 0.85f;
+            R->sky[i][0] = R->sky[i][1] = R->sky[i][2] = y;
+        }
+    }
     R->light_ver = s->light_version;
     R->light_init = 1;
 }
@@ -987,9 +1009,26 @@ static float smap_look(const smap* m, v3 p, v3 n, int pcf)
     return sum * (1.0f / 9.0f);
 }
 
+static int is_grass(int mc)
+{
+    return mc == M_GRASS || mc == M_FIELD;
+}
+
+static float noise_mul(const rctx* R, int mc)
+{
+    return is_grass(mc) ? R->tex_mul * (0.4f + 0.6f * R->grass_mul) : R->tex_mul * 1.6f;
+}
+
+static float blade_noise(const rctx* R, int mc, v3 p)
+{
+    if (!is_grass(mc) || R->grass_mul <= 0) return 0.0f;
+    return R->grass_mul * 0.55f * (vnoise(v3scale(p, 9.0f)) * 2.0f - 1.0f);
+}
+
 static float shadow_at(const rctx* R, v3 p, v3 n, float z)
 {
     float sh = 1.0f, r = -1.0f;
+    if (!R->shadows_on) return 1.0f;
     if (z < R->casc[0].zfar) r = smap_look(&R->casc[0], p, n, R->pcf_on);
     if (r < 0) r = smap_look(&R->casc[1], p, n, R->pcf_on);
     if (r >= 0) sh = r;
@@ -1019,7 +1058,7 @@ static void shade(const rctx* R, v3 p, v3 n, v3 v, v3 alb, int mc, float ao, flo
     v3 amb;
     if (m->noise > 0) {
         float k = vnoise(v3scale(p, m->nfreq)) * 0.65f + vnoise(v3scale(p, m->nfreq * 4.1f)) * 0.35f;
-        k = 1.0f + m->noise * (k * 2.0f - 1.0f);
+        k = 1.0f + m->noise * noise_mul(R, mc) * (k * 2.0f - 1.0f) + blade_noise(R, mc, p);
         alb = v3scale(alb, k);
     }
     if (m->emissive >= 1.0f) {
@@ -1042,7 +1081,7 @@ static void shade(const rctx* R, v3 p, v3 n, v3 v, v3 alb, int mc, float ao, flo
     o[0] = alb.x * (R->sun.x * direct * kd + amb.x * (kd + m->metal * 0.3f));
     o[1] = alb.y * (R->sun.y * direct * kd + amb.y * (kd + m->metal * 0.3f));
     o[2] = alb.z * (R->sun.z * direct * kd + amb.z * (kd + m->metal * 0.3f));
-    if (direct > 0 && m->ks > 0) {
+    if (direct > 0 && m->ks > 0 && R->spec_on) {
         v3 hv = v3norm(v3add(R->L, v));
         float ndh = v3dot(n, hv), vh = v3dot(v, hv), shin = (float)(1 << m->shin), sp, fr;
         if (ndh > 0) {
@@ -1888,10 +1927,10 @@ static void stage_light(void* ctx, int index)
                     fogm[lane] = m->fogmul;
                     if (m->env > 0) anyenv = 1;
                     if (m->emissive > 0) anyem = 1;
-                    if (m->ks > 0) anyspec = 1;
+                    if (m->ks > 0 && R->spec_on) anyspec = 1;
                     aov[lane] = R->ssao_on ? R->aot[(size_t)(y >> AO_SHIFT) * (size_t)R->w2 + (size_t)((x + lane) >> AO_SHIFT)] : 1.0f;
-                    sh[lane] = 0.0f;
-                    if ((gm & (1 << lane)) && ndla[lane] > 0) {
+                    sh[lane] = R->shadows_on ? 0.0f : 1.0f;
+                    if (R->shadows_on && (gm & (1 << lane)) && ndla[lane] > 0) {
                         size_t pi = row + (size_t)x + (size_t)lane;
                         float iwl = 1.0f / zz[lane], sc;
                         v3 pp = v3make(pa[lane], pb[lane], pc[lane]), pn = v3make(na[lane], nb[lane], nc[lane]);
@@ -1916,7 +1955,7 @@ static void stage_light(void* ctx, int index)
                         v3 p;
                         p = v3make(pa[lane], pb[lane], pc[lane]);
                         kk = vnoise(v3scale(p, m->nfreq)) * 0.65f + vnoise(v3scale(p, m->nfreq * 4.1f)) * 0.35f;
-                        kk = 1.0f + m->noise * (kk * 2.0f - 1.0f);
+                        kk = 1.0f + m->noise * noise_mul(R, mc) * (kk * 2.0f - 1.0f) + blade_noise(R, mc, p);
                         f4_store(ra, ar);
                         f4_store(rg, ag);
                         f4_store(rb, ab);
@@ -2425,9 +2464,19 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
         R->lh = h;
     }
     R->quality = s->quality < 0 ? 0 : (s->quality > 2 ? 2 : s->quality);
-    R->ssao_on = R->quality >= 1;
-    R->fxaa_on = R->quality >= 1;
-    R->pcf_on = R->quality >= 1;
+    R->ssao_on = s->opt_ssao >= 0 ? s->opt_ssao : R->quality >= 1;
+    R->fxaa_on = s->opt_fxaa >= 0 ? s->opt_fxaa : R->quality >= 1;
+    R->pcf_on = s->opt_pcf >= 0 ? s->opt_pcf : R->quality >= 1;
+    R->shadows_on = s->opt_shadows;
+    R->spec_on = s->opt_specular;
+    R->tex_mul = s->opt_texture;
+    R->grass_mul = s->opt_grass;
+    R->draw_dist = s->opt_render_distance;
+    if (R->opt_seen != s->opt_version) {
+        R->opt_seen = s->opt_version;
+        R->cache_ok = R->fx_ok = 0;
+        R->light_init = 0;
+    }
     if (!ensure_buffers(R)) {
         vr_set_error("out of memory");
         return 0;
@@ -2456,6 +2505,7 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
         zv = v3dot(d, cam->fwd);
         r = rp->radius;
         if (zv + r < 0.05f) continue;
+        if (R->draw_dist > 0 && zv - r > R->draw_dist) continue;
         xv = v3dot(d, cam->right);
         yv = v3dot(d, cam->up);
         if (fabsf(xv) * R->focal - hwf * zv > r * kx) continue;
@@ -2490,8 +2540,13 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
     }
     tbuf_bin(&R->trans, R->ntiles, R->tw);
    
-    prepare_shadows(R);
-    prepare_char_shadow(R);
+    if (R->shadows_on) {
+        prepare_shadows(R);
+        prepare_char_shadow(R);
+    } else {
+        R->njobs = 0;
+        R->chm.valid = 0;
+    }
    
     vr_pool_run(s->pool, stage_gb, R, R->ntiles + R->njobs);
     if (R->ssao_on) {
@@ -2507,7 +2562,7 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
         g[3] = cam->fwd.x; g[4] = cam->fwd.y; g[5] = cam->fwd.z;
         g[6] = cam->up.x; g[7] = cam->up.y; g[8] = R->focal;
         g[9] = (float)w; g[10] = (float)h; g[11] = (float)s->light_hard;
-        g[12] = (float)R->quality; g[13] = (float)R->full_sg; g[14] = 0.0f;
+        g[12] = (float)R->quality; g[13] = (float)R->full_sg; g[14] = (float)R->opt_seen;
         g[15] = (float)R->chm.valid;
         R->gsig = hmix(0x84222325cbf29ce4ULL, g, 24);
         R->sh_ok = R->cache_ok && R->gsig == R->pgsig;

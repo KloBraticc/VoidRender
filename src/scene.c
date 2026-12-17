@@ -347,6 +347,17 @@ VR_API vr_scene* vr_open(const char* path_utf8)
     s->pool = vr_pool_create(n);
     s->nthreads = vr_pool_threads(s->pool);
     s->quality = 2;
+    s->opt_shadows = 1;
+    s->opt_ssao = -1;
+    s->opt_fxaa = -1;
+    s->opt_pcf = -1;
+    s->opt_specular = 1;
+    s->opt_fog = 1;
+    s->opt_gray_sky = 0;
+    s->opt_character = 1;
+    s->opt_texture = 1.0f;
+    s->opt_grass = 1.0f;
+    s->opt_render_distance = 0.0f;
     s->time_mode = VR_TIME_LOCAL;
     s->time_speed = 60.0f;
     s->cycle_hour = s->place.lighting.clock_time;
@@ -357,6 +368,7 @@ VR_API vr_scene* vr_open(const char* path_utf8)
     vr_update_camera(s);
     vr_update_parts(s);
     vr_char_init(s);
+    s->opt_character_present = s->ch.present;
     s->vm = lvm_create(s);
     if (s->vm) lvm_start_scripts(s->vm);
     vr_log("opened place with %d instances and %d parts using %d threads", s->place.count, s->nparts, s->nthreads);
@@ -688,6 +700,63 @@ VR_API int vr_set_quality(vr_scene* s, int level)
         return 0;
     }
     s->quality = level;
+    return 1;
+}
+
+static int opt_flag(double v)
+{
+    return v < 0 ? -1 : (v >= 0.5 ? 1 : 0);
+}
+
+static float opt_unit(double v)
+{
+    return v < 0 ? 0.0f : (v > 1 ? 1.0f : (float)v);
+}
+
+VR_API int vr_set_option(vr_scene* s, const char* name, double value)
+{
+    if (!s) {
+        vr_set_error("scene is null");
+        return 0;
+    }
+    if (!name || !*name) {
+        vr_set_error("option name is null");
+        return 0;
+    }
+    if (!(value == value)) {
+        vr_set_error("option %s has an invalid value", name);
+        return 0;
+    }
+    if (!strcmp(name, "quality")) {
+        s->quality = value < 0 ? 0 : (value > 2 ? 2 : (int)value);
+    } else if (!strcmp(name, "shadows")) {
+        s->opt_shadows = value >= 0.5;
+    } else if (!strcmp(name, "ssao")) {
+        s->opt_ssao = opt_flag(value);
+    } else if (!strcmp(name, "fxaa")) {
+        s->opt_fxaa = opt_flag(value);
+    } else if (!strcmp(name, "soft_shadows")) {
+        s->opt_pcf = opt_flag(value);
+    } else if (!strcmp(name, "specular")) {
+        s->opt_specular = value >= 0.5;
+    } else if (!strcmp(name, "fog")) {
+        s->opt_fog = value >= 0.5;
+    } else if (!strcmp(name, "gray_sky")) {
+        s->opt_gray_sky = value >= 0.5;
+    } else if (!strcmp(name, "texture_detail")) {
+        s->opt_texture = opt_unit(value);
+    } else if (!strcmp(name, "grass")) {
+        s->opt_grass = opt_unit(value);
+    } else if (!strcmp(name, "render_distance")) {
+        s->opt_render_distance = value > 0 && value < 1e7 ? (float)value : 0.0f;
+    } else if (!strcmp(name, "character")) {
+        s->opt_character = value >= 0.5;
+        s->ch.present = s->opt_character ? s->opt_character_present : 0;
+    } else {
+        vr_set_error("unknown option %s", name);
+        return 0;
+    }
+    s->opt_version++;
     return 1;
 }
 
