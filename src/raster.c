@@ -12,6 +12,7 @@
 #define SKY_N 256
 #define SH_PAD 2
 #define AO_S 4
+#define BSLICES 6
 #define AO_SHIFT 2
 
 typedef struct rtri {
@@ -129,6 +130,7 @@ typedef struct rctx {
     uint64_t gsig;
     unsigned shadow_gen;
     int cr[4], pcr[4], crb[4];
+    int lw, lh;
     cfr proot;
     size_t npx_cap;
     float* ao;
@@ -136,6 +138,15 @@ typedef struct rctx {
     int w2, h2;
     size_t n2_cap;
     smap casc[2];
+    smap cb[2];
+    int bprog;
+    int have_sl;
+    v3 SL, BL;
+    unsigned lver, frame_no, full_sg;
+    unsigned* tlv;
+    unsigned* tsg;
+    unsigned char* tcm;
+    unsigned char* tcp;
     smap chm;
     v3* soup;
     size_t soup_n, soup_cap;
@@ -1387,11 +1398,18 @@ static void prepare_shadows(rctx* R)
     }
     sig[0] = c->eye.x; sig[1] = c->eye.y; sig[2] = c->eye.z;
     sig[3] = c->fwd.x; sig[4] = c->fwd.y; sig[5] = c->fwd.z;
-    sig[6] = R->L.x; sig[7] = R->L.y; sig[8] = R->L.z;
+    if (!R->have_sl) {
+        R->SL = R->L;
+        R->have_sl = 1;
+    }
+    sig[6] = R->SL.x; sig[7] = R->SL.y; sig[8] = R->SL.z;
     sig[9] = (float)R->w / (float)R->h + (float)R->quality * 10.0f;
     same = !memcmp(sig, R->casc[1].sig, sizeof(sig));
     R->casc[1].age++;
     if (!same || (vs != R->casc[1].vsig && R->casc[1].age >= 6) || !R->casc[1].valid) {
+        R->SL = R->L;
+        R->bprog = -1;
+        sig[6] = R->SL.x; sig[7] = R->SL.y; sig[8] = R->SL.z;
         size_t n = 0;
         v3 pts[9];
         for (i = 0; i < 8; i++) {
@@ -1416,19 +1434,75 @@ static void prepare_shadows(rctx* R)
                 for (k = 0; k < m->ntri * 3; k++) R->soup[R->soup_n++] = rp->wp[m->idx[k]];
             }
             frustum_pts(R, 0.3f, 90.0f, pts);
-            smap_prepare(&R->casc[0], res0, R->L, pts, 8, s, 1, R->soup, R->soup_n / 3);
+            smap_prepare(&R->casc[0], res0, R->SL, pts, 8, s, 1, R->soup, R->soup_n / 3);
             R->casc[0].zfar = 85.0f;
             frustum_pts(R, 0.3f, far, pts);
-            smap_prepare(&R->casc[1], res1, R->L, pts, 8, s, 1, R->soup, R->soup_n / 3);
+            smap_prepare(&R->casc[1], res1, R->SL, pts, 8, s, 1, R->soup, R->soup_n / 3);
             R->casc[1].zfar = far;
             R->shadow_gen++;
+            R->full_sg++;
             if (R->casc[0].valid) add_jobs(R, &R->casc[0]);
             if (R->casc[1].valid) add_jobs(R, &R->casc[1]);
         }
         memcpy(R->casc[1].sig, sig, sizeof(sig));
         R->casc[1].vsig = vs;
         R->casc[1].age = 0;
+        } else if (R->bprog < 0 && v3len(v3cross(R->L, R->SL)) > 0.0012f) {
+        v3 pts[8];
+        frustum_pts(R, 0.3f, 90.0f, pts);
+        smap_prepare(&R->cb[0], res0, R->L, pts, 8, s, 1, R->soup, R->soup_n / 3);
+        R->cb[0].zfar = R->casc[0].zfar;
+        frustum_pts(R, 0.3f, R->casc[1].zfar, pts);
+        smap_prepare(&R->cb[1], res1, R->L, pts, 8, s, 1, R->soup, R->soup_n / 3);
+        R->cb[1].zfar = R->casc[1].zfar;
+        R->BL = R->L;
+        R->bprog = R->cb[0].valid && R->cb[1].valid ? 0 : -1;
+    } else if (R->bprog >= 0 && R->bprog < BSLICES) {
+        int k;
+        for (k = 0; k < 2; k++) {
+            smap* m = &R->cb[k];
+            int r0 = m->res * R->bprog / BSLICES, r1 = m->res * (R->bprog + 1) / BSLICES, nb = s->nthreads, b;
+            if (nb < 1) nb = 1;
+            for (b = 0; b < nb && R->njobs < (int)(sizeof(R->jobs) / sizeof(R->jobs[0])); b++) {
+                int y0 = r0 + (r1 - r0) * b / nb, y1 = r0 + (r1 - r0) * (b + 1) / nb;
+                if (y0 >= y1) continue;
+                R->jobs[R->njobs].m = m;
+                R->jobs[R->njobs].y0 = y0;
+                R->jobs[R->njobs].y1 = y1;
+                R->njobs++;
+            }
+        }
+        R->bprog++;
+    } else if (R->bprog >= BSLICES) {
+        R->bprog++;
     }
+    if (R->bprog > BSLICES) {
+        smap t;
+        for (i = 0; i < 2; i++) {
+            float sg[10];
+            unsigned vsg = R->casc[i].vsig, ag = R->casc[i].age;
+            memcpy(sg, R->casc[i].sig, sizeof(sg));
+            t = R->casc[i];
+            R->casc[i] = R->cb[i];
+            R->cb[i] = t;
+            memcpy(R->casc[i].sig, sg, sizeof(sg));
+            R->casc[i].vsig = vsg;
+            R->casc[i].age = ag;
+        }
+        R->SL = R->BL;
+        R->casc[1].sig[6] = R->SL.x;
+        R->casc[1].sig[7] = R->SL.y;
+        R->casc[1].sig[8] = R->SL.z;
+        R->shadow_gen++;
+        R->lver++;
+        R->bprog = -1;
+    }
+}
+
+static void prepare_char_shadow(rctx* R)
+{
+    vr_scene* s = R->s;
+    int i;
     R->chm.valid = 0;
     if (s->ch.present && !s->ch.hidden && R->csoup_n >= 3) {
         cfr root;
@@ -1625,6 +1699,55 @@ static f4 f4_dot3(f4 ax, f4 ay, f4 az, f4 bx, f4 by, f4 bz)
     return f4_add(f4_add(f4_mul(ax, bx), f4_mul(ay, by)), f4_mul(az, bz));
 }
 
+static int char_near(const rctx* R, int tx, int ty)
+{
+    int dx, dy;
+    for (dy = -1; dy <= 1; dy++)
+        for (dx = -1; dx <= 1; dx++) {
+            int nx = tx + dx, ny = ty + dy;
+            if (nx < 0 || ny < 0 || nx >= R->tw || ny >= R->th) continue;
+            if (R->tcm[ny * R->tw + nx] || R->tcp[ny * R->tw + nx]) return 1;
+        }
+    return 0;
+}
+
+static void stage_cmark(void* ctx, int index)
+{
+    rctx* R = (rctx*)ctx;
+    const vr_camera* c = &R->s->cam;
+    const smap* m = &R->chm;
+    int tx = index % R->tw, ty = index / R->tw;
+    int x0 = tx * TILE, y0 = ty * TILE, x1 = x0 + TILE - 1, y1 = y0 + TILE - 1, x, y, hit = 0;
+    R->tcp[index] = R->tcm[index];
+    R->tcm[index] = 0;
+    if (!m->valid || x1 < R->crb[0] || x0 > R->crb[2] || y1 < R->crb[1] || y0 > R->crb[3]) return;
+    if (x1 > R->w - 1) x1 = R->w - 1;
+    if (y1 > R->h - 1) y1 = R->h - 1;
+    for (y = y0; y <= y1 + 3 && !hit; y += 4) {
+        int yy = y > y1 ? y1 : y;
+        float ny = -((float)yy + 0.5f - R->hh) / R->focal;
+        for (x = x0; x <= x1 + 3; x += 4) {
+            int xx = x > x1 ? x1 : x, iu, iv;
+            float iw = R->zb[(size_t)yy * (size_t)R->w + (size_t)xx], nx, z, u, v;
+            v3 p;
+            if (!(iw > 0.0f)) continue;
+            nx = ((float)xx + 0.5f - R->hw) / R->focal;
+            z = 1.0f / iw;
+            p = v3add(c->eye, v3scale(v3add(c->fwd, v3add(v3scale(c->right, nx), v3scale(c->up, ny))), z));
+            u = (v3dot(p, m->au) - m->u0) * m->scale;
+            v = (v3dot(p, m->av) - m->v0) * m->scale;
+            if (!(u >= 0.0f && v >= 0.0f && u < (float)m->res && v < (float)m->res)) continue;
+            iu = (int)u;
+            iv = (int)v;
+            if (m->d[(size_t)iv * (size_t)m->res + (size_t)iu] > -1e29f) {
+                hit = 1;
+                break;
+            }
+        }
+    }
+    R->tcm[index] = (unsigned char)hit;
+}
+
 static void stage_light(void* ctx, int index)
 {
     rctx* R = (rctx*)ctx;
@@ -1633,7 +1756,7 @@ static void stage_light(void* ctx, int index)
     int tx = index % R->tw, ty = index / R->tw;
     int x0 = tx * TILE, y0 = ty * TILE;
     int x1 = x0 + TILE - 1, y1 = y0 + TILE - 1;
-    int x, y, i, lane, k;
+    int x, y, i, lane, k, tsh_ok = 0;
     float th[TPX * 3];
     float cos_in = 0.99993f, cos_out = 0.99985f;
     const float nk = 1.0f / 511.5f, ck = 1.0f / 255.0f;
@@ -1655,12 +1778,15 @@ static void stage_light(void* ctx, int index)
             for (i = b->cnt[index]; i < b->cnt[index + 1]; i++)
                 hh = hmix(hh, &b->t[b->idx[i]], offsetof(rtri, tex) / 4);
         }
-        if (R->cache_ok && hh == R->thash[index] && (x1 < R->crb[0] || x0 > R->crb[2] || y1 < R->crb[1] || y0 > R->crb[3])) {
+        if (R->cache_ok && hh == R->thash[index] && !char_near(R, tx, ty) && (R->tlv[index] == R->lver || ((unsigned)index + R->frame_no) % 8u != 0u)) {
             R->tdirty[index] = 0;
             return;
         }
+        tsh_ok = R->sh_ok && R->thash[index] == hh && R->tsg[index] == R->shadow_gen;
         R->thash[index] = hh;
         R->tdirty[index] = 1;
+        R->tlv[index] = R->lver;
+        R->tsg[index] = R->shadow_gen;
     }
     for (y = y0; y <= y1; y++) {
         float ny = -((float)y + 0.5f - R->hh) / R->focal;
@@ -1766,7 +1892,7 @@ static void stage_light(void* ctx, int index)
                         size_t pi = row + (size_t)x + (size_t)lane;
                         float iwl = 1.0f / zz[lane], sc;
                         v3 pp = v3make(pa[lane], pb[lane], pc[lane]), pn = v3make(na[lane], nb[lane], nc[lane]);
-                        if (R->sh_ok && R->shz[pi] == iwl) {
+                        if (tsh_ok && R->shz[pi] == iwl) {
                             sc = R->shc[pi];
                         } else {
                             float r = -1.0f;
@@ -2171,6 +2297,14 @@ void vr_raster_free(vr_scene* s)
         free(R->thash);
         free(R->tdirty);
         free(R->tsky);
+        free(R->tlv);
+        free(R->tsg);
+        free(R->tcm);
+        free(R->tcp);
+        free(R->cb[0].d);
+        free(R->cb[0].proj);
+        free(R->cb[1].d);
+        free(R->cb[1].proj);
         free(R->ao);
         free(R->aot);
         free(R->soup);
@@ -2227,12 +2361,20 @@ static int ensure_buffers(rctx* R)
         free(R->thash);
         free(R->tdirty);
         free(R->tsky);
+        free(R->tlv);
+        free(R->tsg);
+        free(R->tcm);
+        free(R->tcp);
         R->ghash = (uint64_t*)calloc((size_t)R->ntiles, sizeof(uint64_t));
         R->thash = (uint64_t*)calloc((size_t)R->ntiles, sizeof(uint64_t));
         R->tdirty = (unsigned char*)calloc((size_t)R->ntiles, 1);
         R->tsky = (unsigned char*)calloc((size_t)R->ntiles, 1);
+        R->tlv = (unsigned*)calloc((size_t)R->ntiles, sizeof(unsigned));
+        R->tsg = (unsigned*)calloc((size_t)R->ntiles, sizeof(unsigned));
+        R->tcm = (unsigned char*)calloc((size_t)R->ntiles, 1);
+        R->tcp = (unsigned char*)calloc((size_t)R->ntiles, 1);
         R->cache_ok = R->fx_ok = 0;
-        if (!R->ghash || !R->thash || !R->tdirty || !R->tsky) {
+        if (!R->ghash || !R->thash || !R->tdirty || !R->tsky || !R->tlv || !R->tsg || !R->tcm || !R->tcp) {
             R->tcap = 0;
             return 0;
         }
@@ -2253,6 +2395,7 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
             vr_set_error("out of memory");
             return 0;
         }
+        R->bprog = -1;
         s->raster = R;
     }
     if (!s->chunks) {
@@ -2273,6 +2416,11 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
     R->tw = (w + TILE - 1) / TILE;
     R->th = (h + TILE - 1) / TILE;
     R->ntiles = R->tw * R->th;
+    if (w != R->lw || h != R->lh) {
+        R->cache_ok = R->fx_ok = 0;
+        R->lw = w;
+        R->lh = h;
+    }
     R->quality = s->quality < 0 ? 0 : (s->quality > 2 ? 2 : s->quality);
     R->ssao_on = R->quality >= 1;
     R->fxaa_on = R->quality >= 1;
@@ -2285,7 +2433,11 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
     R->focal = (float)h * 0.5f / tanh_;
     R->hw = (float)w * 0.5f;
     R->hh = (float)h * 0.5f;
-    if (!R->light_init || R->light_ver != s->light_version) build_sky(R);
+    if (!R->light_init || R->light_ver != s->light_version) {
+        build_sky(R);
+        R->lver++;
+    }
+    R->frame_no++;
     R->twk = (float)floor(s->time * 3.0) * 1.7f;
     ssao_init();
     hwf = R->hw;
@@ -2334,7 +2486,10 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
         if (R->trans.n > 1) qsort(R->trans.t, (size_t)R->trans.n, sizeof(rtri), tri_back_to_front);
     }
     tbuf_bin(&R->trans, R->ntiles, R->tw);
+   
     prepare_shadows(R);
+    prepare_char_shadow(R);
+   
     vr_pool_run(s->pool, stage_gb, R, R->ntiles + R->njobs);
     if (R->ssao_on) {
         int nb = (R->h2 + 7) / 8;
@@ -2348,8 +2503,8 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
         g[0] = cam->eye.x; g[1] = cam->eye.y; g[2] = cam->eye.z;
         g[3] = cam->fwd.x; g[4] = cam->fwd.y; g[5] = cam->fwd.z;
         g[6] = cam->up.x; g[7] = cam->up.y; g[8] = R->focal;
-        g[9] = (float)w; g[10] = (float)h; g[11] = (float)s->light_version;
-        g[12] = (float)R->quality; g[13] = (float)R->shadow_gen; g[14] = R->exposure;
+        g[9] = (float)w; g[10] = (float)h; g[11] = (float)s->light_hard;
+        g[12] = (float)R->quality; g[13] = (float)R->full_sg; g[14] = 0.0f;
         g[15] = (float)R->chm.valid;
         R->gsig = hmix(0x84222325cbf29ce4ULL, g, 24);
         R->sh_ok = R->cache_ok && R->gsig == R->pgsig;
@@ -2360,15 +2515,34 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
             vr_char_get_frame(s, &root);
         }
         if (R->chm.valid && memcmp(&root, &R->proot, sizeof(root)) != 0) {
-            static const float depth[6] = { 6.0f, 0.0f, -8.0f, -30.0f, -90.0f, -250.0f };
+            float depth[6], ext = (root.p.y - s->map_min.y + 6.0f) / (R->L.y > 0.05f ? R->L.y : 0.05f);
             int k, all = 0;
+            if (ext > 250.0f) ext = 250.0f;
+            depth[0] = 6.0f;
+            depth[1] = 0.0f;
+            depth[2] = -ext * 0.1f;
+            depth[3] = -ext * 0.3f;
+            depth[4] = -ext * 0.6f;
+            depth[5] = -ext;
             R->proot = root;
             for (k = 0; k < 24; k++) {
                 float sx, sy, dep, du = (k & 1) ? 4.6f : -4.6f, dv = (k & 2) ? 4.6f : -4.6f;
-                v3 p = v3add(root.p, v3add(v3add(v3scale(R->chm.au, du), v3scale(R->chm.av, dv)), v3scale(R->L, depth[k >> 2])));
+                v3 base = v3add(root.p, v3add(v3scale(R->chm.au, du), v3scale(R->chm.av, dv)));
+                v3 p = v3add(base, v3scale(R->L, depth[k >> 2]));
                 if (!vr_project(s, p, w, h, &sx, &sy, &dep)) {
-                    all = 1;
-                    break;
+                    float lo = 0.0f, hi = 1.0f;
+                    int it;
+                    if (!vr_project(s, base, w, h, &sx, &sy, &dep)) continue;
+                    for (it = 0; it < 12; it++) {
+                        float mid = (lo + hi) * 0.5f;
+                        if (vr_project(s, v3add(base, v3scale(R->L, depth[k >> 2] * mid)), w, h, &sx, &sy, &dep)) lo = mid;
+                        else hi = mid;
+                    }
+                    vr_project(s, v3add(base, v3scale(R->L, depth[k >> 2] * lo)), w, h, &sx, &sy, &dep);
+                    if (sx < -1e6f) sx = -1e6f;
+                    if (sx > 1e6f) sx = 1e6f;
+                    if (sy < -1e6f) sy = -1e6f;
+                    if (sy > 1e6f) sy = 1e6f;
                 }
                 if ((int)sx - 2 < R->cr[0]) R->cr[0] = (int)sx - 2;
                 if ((int)sy - 2 < R->cr[1]) R->cr[1] = (int)sy - 2;
@@ -2387,6 +2561,7 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
         if (R->pcr[3] > R->crb[3]) R->crb[3] = R->pcr[3];
         memcpy(R->pcr, R->cr, sizeof(R->cr));
     }
+    vr_pool_run(s->pool, stage_cmark, R, R->ntiles);
     vr_pool_run(s->pool, stage_light, R, R->ntiles);
     vr_pool_run(s->pool, stage_out, R, R->ntiles);
     R->cache_ok = 1;

@@ -186,6 +186,7 @@ void vr_char_get_frame(const vr_scene* s, cfr* out)
     float roll, pitch;
     if (a < 0) a = 0;
     if (a > 1) a = 1;
+    if (c->dragging) a = 1;
     pos = v3lerp(c->prev.pos, c->cur.pos, a);
     roll = c->prev.tilt_z + (c->cur.tilt_z - c->prev.tilt_z) * a;
     pitch = c->prev.tilt_x + (c->cur.tilt_x - c->prev.tilt_x) * a;
@@ -219,11 +220,13 @@ static void fixed_step(vr_scene* s)
     cam_axes(s, &fh, &rh);
     if (c->dragging) {
         v3 target = c->has_target ? c->drag_target : c->gpos;
-        v3 acc = v3sub(v3scale(v3sub(target, c->gpos), 500.0f), v3scale(c->gvel, 2.0f * sqrtf(500.0f)));
-        float L = v3len(c->grab_local), lat, ver, g = 60.0f;
+        v3 nv = v3scale(v3sub(target, c->gpos), 1.0f / dt);
+        v3 acc = v3scale(v3sub(nv, c->gvel), 1.0f / dt);
+        float L = v3len(c->grab_local), lat, ver, g = 60.0f, al = v3len(acc);
         if (L < 1.5f) L = 1.5f;
-        c->gvel = v3add(c->gvel, v3scale(acc, dt));
-        c->gpos = v3add(c->gpos, v3scale(c->gvel, dt));
+        if (al > 400.0f) acc = v3scale(acc, 400.0f / al);
+        c->gvel = v3lerp(c->gvel, nv, 0.35f);
+        c->gpos = target;
         lat = v3dot(acc, rh);
         ver = v3dot(acc, fh);
         c->roll_v += (-(g / L) * sinf(c->roll) + (lat / L) * cosf(c->roll) * 0.35f) * dt;
@@ -256,12 +259,11 @@ static void fixed_step(vr_scene* s)
             if (ground_below(s, v3make(np.x, c->cur.pos.y - c->feet + 0.6f, np.z), &gy) && np.y - c->feet <= gy && c->vel.y <= 0) {
                 np.y = gy + c->feet;
                 c->ground_y = gy;
+                c->vel.x = 0.0f;
+                c->vel.z = 0.0f;
                 if (c->thrown && c->vel.y < -14.0f) {
-                    c->roll_v += c->vel.x * 0.02f;
                     c->pitch_v += -c->vel.y * 0.03f;
                     c->vel.y = -c->vel.y * 0.32f;
-                    c->vel.x *= 0.55f;
-                    c->vel.z *= 0.55f;
                 } else {
                     c->vel = v3make(0, 0, 0);
                     c->grounded = 1;
@@ -389,8 +391,12 @@ int vr_char_pointer(vr_scene* s, int kind, float x, float y, int w, int h)
             if (fabsf(den) > 1e-5f) {
                 float tt = v3dot(v3sub(c->plane_point, o), c->plane_normal) / den;
                 if (tt > 0.5f && tt < 5000.0f) {
+                    cfr R;
                     c->drag_target = v3add(o, v3scale(d, tt));
                     c->has_target = 1;
+                    R = char_rot(s, c->cur.yaw, c->roll, c->pitch);
+                    c->cur.pos = v3sub(c->drag_target, cf_rotate(&R, c->grab_local));
+                    c->prev = c->cur;
                 }
             }
             return 1;
@@ -403,6 +409,7 @@ int vr_char_pointer(vr_scene* s, int kind, float x, float y, int w, int h)
         c->thrown = 1;
         c->vel = c->gvel;
         if (v3len(c->vel) > 80.0f) c->vel = v3scale(v3norm(c->vel), 80.0f);
+        if (v3len(c->vel) < 6.0f) c->vel = v3make(0, 0, 0);
         return 1;
     }
     return ray_char(s, o, d, &t);

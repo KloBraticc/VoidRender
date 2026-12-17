@@ -92,7 +92,11 @@ void vr_time_tick(vr_scene* s, double dt)
         }
         s->cur_hour = fmodf(s->cur_hour + d + 24.0f, 24.0f);
     }
-    if (s->time_mode != VR_TIME_PLACE && fabsf(hour_diff(s->cur_hour, s->lit_hour)) >= 1.0f / 60.0f) vr_compute_lighting(s);
+    if (s->time_mode != VR_TIME_PLACE && fabsf(hour_diff(s->cur_hour, s->lit_hour)) >= 1.0f / 300.0f) {
+        s->light_soft = fabsf(hour_diff(s->cur_hour, s->lit_hour)) < 0.05f;
+        vr_compute_lighting(s);
+        s->light_soft = 0;
+    }
 }
 
 void vr_compute_lighting(vr_scene* s)
@@ -165,6 +169,7 @@ void vr_compute_lighting(vr_scene* s)
     }
     s->exposure = powf(2.0f, L->exposure < -3 ? -3 : (L->exposure > 3 ? 3 : L->exposure)) * (1.0f + 1.6f * s->night);
     s->light_version++;
+    if (!s->light_soft) s->light_hard++;
 }
 
 void vr_update_camera(vr_scene* s)

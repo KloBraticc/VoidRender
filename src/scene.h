@@ -149,6 +149,8 @@ struct vr_scene {
     float exposure;
     int quality;
     unsigned light_version;
+    unsigned light_hard;
+    int light_soft;
     vr_pool* pool;
     int nthreads;
     vr_chunk* chunks;
