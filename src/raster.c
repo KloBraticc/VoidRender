@@ -511,9 +511,25 @@ static void emit_part(const rctx* R, vr_chunk* ch, const vr_rpart* rp)
     int transparent = rp->alpha < 0.999f;
     tbuf* dst = transparent ? &ch->tr : &ch->op;
     cvert* cv;
-    if (!chunk_reserve(ch, m->nv)) return;
+    int nv = m->nv;
+    if (rp->blades) {
+        float d = v3len(v3sub(rp->center, s->cam.eye)), f = 1.0f, lod;
+        if (d > s->opt_grass_min) f = 1.0f - (d - s->opt_grass_min) / (s->opt_grass_max - s->opt_grass_min + 1e-3f);
+        lod = 32.0f / (d + 1.0f);
+        if (lod > 1.0f) lod = 1.0f;
+        if (lod < 0.08f) lod = 0.08f;
+        f *= lod;
+        if (f < 0) f = 0;
+        ntri = ((int)((float)ntri * f + 0.5f)) & ~1;
+    }
+    if (rp->blades) {
+        if (ntri <= 0) return;
+        nv = (ntri / 2) * 4;
+        if (nv > m->nv) nv = m->nv;
+    }
+    if (!chunk_reserve(ch, nv)) return;
     cv = (cvert*)ch->clip;
-    for (i = 0; i < m->nv; i++) {
+    for (i = 0; i < nv; i++) {
         to_clip(R, rp->wp[i], &cv[i]);
         cv[i].a[0] = rp->col[i * 3];
         cv[i].a[1] = rp->col[i * 3 + 1];
@@ -523,16 +539,6 @@ static void emit_part(const rctx* R, vr_chunk* ch, const vr_rpart* rp)
         cv[i].a[5] = rp->wn[i].x;
         cv[i].a[6] = rp->wn[i].y;
         cv[i].a[7] = rp->wn[i].z;
-    }
-    if (rp->blades) {
-        float d = v3len(v3sub(rp->center, s->cam.eye)), f = 1.0f, lod;
-        if (d > s->opt_grass_min) f = 1.0f - (d - s->opt_grass_min) / (s->opt_grass_max - s->opt_grass_min + 1e-3f);
-        lod = 70.0f / (d + 1.0f);
-        if (lod > 1.0f) lod = 1.0f;
-        if (lod < 0.3f) lod = 0.3f;
-        f *= lod;
-        if (f < 0) f = 0;
-        ntri = (int)((float)ntri * f + 0.5f);
     }
     for (i = 0; i < ntri; i++) {
         const int* id = &m->idx[i * 3];

@@ -5,7 +5,7 @@
 #define TV 4.0f
 #define TGROUP 8
 #define BCELL 16.0f
-#define BDENSITY 1.6f
+#define BDENSITY 2.2f
 
 static const unsigned char tcolor[23][3] = {
     {0,0,0},{12,84,92},{111,126,62},{88,89,86},{152,152,152},{138,97,73},{207,203,167},{172,148,108},{99,100,102},{221,228,229},{235,253,255},{148,124,95},
@@ -410,6 +410,37 @@ static int mesh_grid(vr_scene* s, const tgrid* g, int terrain_inst, tbuild* b, i
     return 1;
 }
 
+static void relax_mesh(tbuild* b)
+{
+    v3* sum = (v3*)calloc((size_t)b->nv, sizeof(v3));
+    int* cnt = (int*)calloc((size_t)b->nv, sizeof(int));
+    int it, i, k;
+    if (!sum || !cnt) { free(sum); free(cnt); return; }
+    for (it = 0; it < 3; it++) {
+        memset(sum, 0, sizeof(v3) * (size_t)b->nv);
+        memset(cnt, 0, sizeof(int) * (size_t)b->nv);
+        for (i = 0; i < b->ni; i += 3)
+            for (k = 0; k < 3; k++) {
+                int a = b->idx[i + k], c = b->idx[i + (k + 1) % 3];
+                sum[a] = v3add(sum[a], b->p[c]);
+                cnt[a]++;
+                sum[c] = v3add(sum[c], b->p[a]);
+                cnt[c]++;
+            }
+        for (i = 0; i < b->nv; i++)
+            if (cnt[i]) b->p[i] = v3lerp(b->p[i], v3scale(sum[i], 1.0f / (float)cnt[i]), 0.5f);
+    }
+    memset(sum, 0, sizeof(v3) * (size_t)b->nv);
+    for (i = 0; i < b->ni; i += 3) {
+        v3 fn = v3cross(v3sub(b->p[b->idx[i + 1]], b->p[b->idx[i]]), v3sub(b->p[b->idx[i + 2]], b->p[b->idx[i]]));
+        for (k = 0; k < 3; k++) sum[b->idx[i + k]] = v3add(sum[b->idx[i + k]], fn);
+    }
+    for (i = 0; i < b->nv; i++)
+        b->n[i] = v3norm(v3add(v3norm(sum[i]), v3scale(b->n[i], 0.25f)));
+    free(sum);
+    free(cnt);
+}
+
 static int build_blades(vr_scene* s, const tbuild* b, int terrain_inst)
 {
     v3 mn = v3make(1e30f, 1e30f, 1e30f), mx = v3make(-1e30f, -1e30f, -1e30f);
@@ -471,36 +502,53 @@ static int build_blades(vr_scene* s, const tbuild* b, int terrain_inst)
             if (rng_unit(&seed) < want - (float)cnt) cnt++;
             for (j = 0; j < cnt; j++) {
                 float u = rng_unit(&seed), v = rng_unit(&seed), ang = rng_unit(&seed) * 6.2831853f;
-                float h = 1.6f + rng_unit(&seed) * 1.4f, w = 0.22f + rng_unit(&seed) * 0.14f;
-                float lean = 0.25f + rng_unit(&seed) * 0.6f, lang = rng_unit(&seed) * 6.2831853f;
-                float shade = 0.85f + rng_unit(&seed) * 0.3f;
-                v3 base, side, tip;
-                float cb[3], ct[3];
-                int v0, v1, v2;
+                float h = 1.3f + rng_unit(&seed) * 1.5f, w = 0.11f + rng_unit(&seed) * 0.08f;
+                float lean = 0.35f + rng_unit(&seed) * 0.75f, lang = rng_unit(&seed) * 6.2831853f;
+                float shade = 0.8f + rng_unit(&seed) * 0.35f, dry = rng_unit(&seed);
+                v3 base, side, tip, mid, ln;
+                float cb[3], ct[3], cm[3];
+                int v0, v1, v2, v3_;
                 if (u + v > 1) { u = 1 - u; v = 1 - v; }
                 base = v3add(a, v3add(v3scale(v3sub(c, a), u), v3scale(v3sub(d, a), v)));
                 base.y -= 0.15f;
                 side = v3make(cosf(ang) * w, 0, sinf(ang) * w);
                 tip = v3add(base, v3make(cosf(lang) * lean, h, sinf(lang) * lean));
+                mid = v3add(base, v3make(cosf(lang) * lean * 0.3f, h * 0.55f, sinf(lang) * lean * 0.3f));
+                mid = v3add(mid, v3scale(side, 0.55f));
+                ln = v3norm(v3add(n, v3make(cosf(lang) * 0.35f, 0.4f, sinf(lang) * 0.35f)));
                 lit_color(m, cb);
                 lit_color(m, ct);
-                cb[0] *= 0.62f * shade; cb[1] *= 0.66f * shade; cb[2] *= 0.6f * shade;
-                ct[0] *= 1.12f * shade; ct[1] *= 1.18f * shade; ct[2] *= 0.95f * shade;
-                v0 = tb_vert(&bl, v3sub(base, side), n, cb, m);
-                v1 = tb_vert(&bl, v3add(base, side), n, cb, m);
-                v2 = tb_vert(&bl, tip, n, ct, m);
-                if (v0 < 0 || v1 < 0 || v2 < 0 || !tb_tri(&bl, v0, v1, v2)) { tb_free(&bl); free(cell); free(order); free(start); return 0; }
-                nbt++;
+                if (dry > 0.82f) { ct[0] *= 1.35f; ct[1] *= 1.12f; ct[2] *= 0.7f; }
+                else if (dry < 0.2f) { ct[0] *= 0.8f; ct[1] *= 1.02f; ct[2] *= 0.85f; }
+                cb[0] *= 0.32f * shade; cb[1] *= 0.38f * shade; cb[2] *= 0.3f * shade;
+                ct[0] *= 1.08f * shade; ct[1] *= 1.12f * shade; ct[2] *= 0.9f * shade;
+                cm[0] = (cb[0] + ct[0] * 2.0f) / 3.0f; cm[1] = (cb[1] + ct[1] * 2.0f) / 3.0f; cm[2] = (cb[2] + ct[2] * 2.0f) / 3.0f;
+                v0 = tb_vert(&bl, v3sub(base, side), ln, cb, m);
+                v1 = tb_vert(&bl, v3add(base, side), ln, cb, m);
+                v2 = tb_vert(&bl, mid, ln, cm, m);
+                v3_ = tb_vert(&bl, tip, ln, ct, m);
+                if (v0 < 0 || v1 < 0 || v2 < 0 || v3_ < 0 || !tb_tri(&bl, v0, v1, v2) || !tb_tri(&bl, v0, v2, v3_)) { tb_free(&bl); free(cell); free(order); free(start); return 0; }
+                nbt += 2;
             }
         }
         if (!nbt) continue;
         tris = (int*)malloc(sizeof(int) * (size_t)nbt);
         if (!tris) break;
-        for (k = 0; k < nbt; k++) tris[k] = k;
-        for (k = nbt - 1; k > 0; k--) {
-            int r = (int)(rng_next(&seed) % (uint32_t)(k + 1)), t = tris[k];
-            tris[k] = tris[r];
-            tris[r] = t;
+        {
+            int nbl = nbt / 2;
+            int* perm = (int*)malloc(sizeof(int) * (size_t)(nbl ? nbl : 1));
+            if (!perm) { free(tris); break; }
+            for (k = 0; k < nbl; k++) perm[k] = k;
+            for (k = nbl - 1; k > 0; k--) {
+                int r = (int)(rng_next(&seed) % (uint32_t)(k + 1)), t = perm[k];
+                perm[k] = perm[r];
+                perm[r] = t;
+            }
+            for (k = 0; k < nbl; k++) {
+                tris[k * 2] = perm[k] * 2;
+                tris[k * 2 + 1] = perm[k] * 2 + 1;
+            }
+            free(perm);
         }
         {
             vr_rpart* rp = add_part(s, terrain_inst);
@@ -539,6 +587,7 @@ int vr_terrain_build(vr_scene* s)
         tb_free(&b);
         return 1;
     }
+    relax_mesh(&b);
     tris = (int*)malloc(sizeof(int) * (size_t)(b.ni / 3 + 1));
     if (tris) {
         int grp, ntri = b.ni / 3;
