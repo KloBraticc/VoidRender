@@ -20,6 +20,7 @@ add_library(voidrender SHARED
   src/place.c
   src/rbxl.c
   src/mesh.c
+  src/terrain.c
   src/raster.c
   src/scene.c
   src/character.c

@@ -506,8 +506,8 @@ static int soup_reserve(v3** buf, size_t* cap, size_t need)
 static void emit_part(const rctx* R, vr_chunk* ch, const vr_rpart* rp)
 {
     const vr_scene* s = R->s;
-    const vr_mesh* m = &s->tpl[rp->tpl];
-    int i, mat = material_class(rp->material);
+    const vr_mesh* m = VR_PART_MESH(s, rp);
+    int i, mat = material_class(rp->material), ntri = m->ntri;
     int transparent = rp->alpha < 0.999f;
     tbuf* dst = transparent ? &ch->tr : &ch->op;
     cvert* cv;
@@ -524,13 +524,23 @@ static void emit_part(const rctx* R, vr_chunk* ch, const vr_rpart* rp)
         cv[i].a[6] = rp->wn[i].y;
         cv[i].a[7] = rp->wn[i].z;
     }
-    for (i = 0; i < m->ntri; i++) {
+    if (rp->blades) {
+        float d = v3len(v3sub(rp->center, s->cam.eye)), f = 1.0f, lod;
+        if (d > s->opt_grass_min) f = 1.0f - (d - s->opt_grass_min) / (s->opt_grass_max - s->opt_grass_min + 1e-3f);
+        lod = 70.0f / (d + 1.0f);
+        if (lod > 1.0f) lod = 1.0f;
+        if (lod < 0.3f) lod = 0.3f;
+        f *= lod;
+        if (f < 0) f = 0;
+        ntri = (int)((float)ntri * f + 0.5f);
+    }
+    for (i = 0; i < ntri; i++) {
         const int* id = &m->idx[i * 3];
         const cvert* a = &cv[id[0]];
         const cvert* b = &cv[id[1]];
         const cvert* c = &cv[id[2]];
         int flags = 0;
-        if (!transparent && v3dot(rp->fn[i], v3sub(rp->wp[id[0]], s->cam.eye)) >= 0) continue;
+        if (!transparent && !rp->blades && v3dot(rp->fn[i], v3sub(rp->wp[id[0]], s->cam.eye)) >= 0) continue;
         if (a->a[0] == b->a[0] && a->a[0] == c->a[0] && a->a[1] == b->a[1] && a->a[1] == c->a[1] && a->a[2] == b->a[2] && a->a[2] == c->a[2])
             flags |= TF_FLAT;
         if (a->a[5] == b->a[5] && a->a[5] == c->a[5] && a->a[6] == b->a[6] && a->a[6] == c->a[6] && a->a[7] == b->a[7] && a->a[7] == c->a[7])
@@ -1434,7 +1444,7 @@ static void prepare_shadows(rctx* R)
     R->njobs = 0;
     for (i = 0; i < s->nparts; i++) {
         const vr_rpart* rp = &s->parts[i];
-        if (rp->hidden || rp->tpl < 0 || rp->alpha < 0.99f || rp->material == 2048 || rp->radius > 1500.0f) continue;
+        if (rp->hidden || rp->tpl < 0 || rp->blades || rp->alpha < 0.99f || rp->material == 2048 || rp->radius > 1500.0f) continue;
         vs = (vs ^ (unsigned)rp->inst) * 16777619u;
         vs = (vs ^ rp->version) * 16777619u;
     }
@@ -1462,8 +1472,8 @@ static void prepare_shadows(rctx* R)
         far = dmax < 120.0f ? 120.0f : (dmax > 1500.0f ? 1500.0f : dmax);
         for (i = 0; i < s->nparts; i++) {
             const vr_rpart* rp = &s->parts[i];
-            if (rp->hidden || rp->tpl < 0 || rp->alpha < 0.99f || rp->material == 2048 || rp->radius > 1500.0f) continue;
-            n += (size_t)s->tpl[rp->tpl].ntri * 3;
+            if (rp->hidden || rp->tpl < 0 || rp->blades || rp->alpha < 0.99f || rp->material == 2048 || rp->radius > 1500.0f) continue;
+            n += (size_t)VR_PART_MESH(s, rp)->ntri * 3;
         }
         if (soup_reserve(&R->soup, &R->soup_cap, n + 3)) {
             R->soup_n = 0;
@@ -1471,8 +1481,8 @@ static void prepare_shadows(rctx* R)
                 const vr_rpart* rp = &s->parts[i];
                 const vr_mesh* m;
                 int k;
-                if (rp->hidden || rp->tpl < 0 || rp->alpha < 0.99f || rp->material == 2048 || rp->radius > 1500.0f) continue;
-                m = &s->tpl[rp->tpl];
+                if (rp->hidden || rp->tpl < 0 || rp->blades || rp->alpha < 0.99f || rp->material == 2048 || rp->radius > 1500.0f) continue;
+                m = VR_PART_MESH(s, rp);
                 for (k = 0; k < m->ntri * 3; k++) R->soup[R->soup_n++] = rp->wp[m->idx[k]];
             }
             frustum_pts(R, 0.3f, 90.0f, pts);
@@ -2504,6 +2514,7 @@ int vr_render_frame(vr_scene* s, uint32_t* bgra, int w, int h, int stride)
         d = v3sub(rp->center, cam->eye);
         zv = v3dot(d, cam->fwd);
         r = rp->radius;
+        if (rp->blades && (s->opt_grass_max <= 0.0f || v3len(d) - r > s->opt_grass_max)) continue;
         if (zv + r < 0.05f) continue;
         if (R->draw_dist > 0 && zv - r > R->draw_dist) continue;
         xv = v3dot(d, cam->right);

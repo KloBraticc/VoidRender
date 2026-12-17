@@ -87,6 +87,8 @@ typedef struct vr_place {
     int count;
     int cap;
     vr_lighting lighting;
+    unsigned char* smooth_grid;
+    size_t smooth_grid_len;
 } vr_place;
 
 void vr_set_error(const char* fmt, ...);

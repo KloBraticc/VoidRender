@@ -236,6 +236,10 @@ static int parse_prop(vr_place* pl, rd* r, rclass* classes, int nclasses, char**
                 free(in->source);
                 in->source = s;
                 s = NULL;
+            } else if (!strcmp(prop, "SmoothGrid") && !strcmp(in->cls, "Terrain") && !pl->smooth_grid) {
+                pl->smooth_grid = (unsigned char*)s;
+                pl->smooth_grid_len = len;
+                s = NULL;
             } else if (in->kind == VK_LIGHTING || !strcmp(in->cls, "Atmosphere")) {
                 apply_lighting(pl, in, prop, 1, s);
             }

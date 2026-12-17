@@ -46,7 +46,12 @@ typedef struct vr_rpart {
     int dynamic;
     float spec;
     float emissive;
+    const vr_mesh* mesh;
+    int terrain;
+    int blades;
 } vr_rpart;
+
+#define VR_PART_MESH(s, rp) ((rp)->mesh ? (rp)->mesh : &(s)->tpl[(rp)->tpl])
 
 typedef struct vr_camera {
     v3 eye;
@@ -146,6 +151,8 @@ struct vr_scene {
     int workspace;
     int lighting;
     int camera_part;
+    int cam_override;
+    vr_camera cam_fixed;
     vr_mesh tpl[TPL_COUNT];
     vr_rpart* parts;
     int nparts;
@@ -190,6 +197,9 @@ struct vr_scene {
     int opt_character_present;
     float opt_texture;
     float opt_grass;
+    float opt_grass_min;
+    float opt_grass_max;
+    int nterrain;
     float opt_render_distance;
     unsigned opt_version;
     unsigned light_version;
@@ -209,6 +219,8 @@ struct vr_scene {
 void vr_mesh_free(vr_mesh* m);
 int vr_build_templates(vr_scene* s);
 int vr_build_parts(vr_scene* s);
+int vr_terrain_build(vr_scene* s);
+void vr_parts_free(vr_scene* s);
 void vr_update_parts(vr_scene* s);
 void vr_compute_lighting(vr_scene* s);
 void vr_time_tick(vr_scene* s, double dt);

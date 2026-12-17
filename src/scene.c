@@ -178,6 +178,10 @@ void vr_update_camera(vr_scene* s)
     vr_place* pl = &s->place;
     int cp = vr_place_find_child(pl, s->workspace, "CameraPart");
     s->camera_part = cp;
+    if (s->cam_override) {
+        *c = s->cam_fixed;
+        return;
+    }
     c->fov_deg = 70.0f;
     if (cp >= 0 && pl->inst[cp].kind == VK_PART) {
         const cfr* cf = &pl->inst[cp].cf;
@@ -269,15 +273,7 @@ static void scene_free(vr_scene* s)
     if (s->vm) lvm_destroy(s->vm);
     vr_raster_free(s);
     if (s->pool) vr_pool_destroy(s->pool);
-    if (s->parts) {
-        for (i = 0; i < s->nparts; i++) {
-            free(s->parts[i].wp);
-            free(s->parts[i].wn);
-            free(s->parts[i].col);
-            free(s->parts[i].fn);
-        }
-        free(s->parts);
-    }
+    vr_parts_free(s);
     free(s->order);
     free(s->order_key);
     for (i = 0; i < TPL_COUNT; i++) vr_mesh_free(&s->tpl[i]);
@@ -357,6 +353,8 @@ VR_API vr_scene* vr_open(const char* path_utf8)
     s->opt_character = 1;
     s->opt_texture = 1.0f;
     s->opt_grass = 1.0f;
+    s->opt_grass_min = 100.0f;
+    s->opt_grass_max = 290.0f;
     s->opt_render_distance = 0.0f;
     s->time_mode = VR_TIME_LOCAL;
     s->time_speed = 60.0f;
@@ -417,7 +415,7 @@ VR_API int vr_render(vr_scene* s, unsigned int* bgra, int width, int height, int
     }
     for (i = 0; i < s->place.count; i++)
         if (s->place.inst[i].kind == VK_PART) n++;
-    if (n != s->nparts) {
+    if (n != s->nparts - s->nterrain) {
         if (!vr_build_parts(s)) return 0;
     }
     vr_update_camera(s);
@@ -713,6 +711,28 @@ static float opt_unit(double v)
     return v < 0 ? 0.0f : (v > 1 ? 1.0f : (float)v);
 }
 
+VR_API int vr_set_camera(vr_scene* s, float ex, float ey, float ez, float tx, float ty, float tz, float fov_deg)
+{
+    vr_camera* c;
+    if (!s) {
+        vr_set_error("scene is null");
+        return 0;
+    }
+    c = &s->cam_fixed;
+    c->eye = v3make(ex, ey, ez);
+    c->fwd = v3norm(v3sub(v3make(tx, ty, tz), c->eye));
+    if (fabsf(c->fwd.y) > 0.995f) {
+        c->right = v3make(1, 0, 0);
+    } else {
+        c->right = v3norm(v3cross(c->fwd, v3make(0, 1, 0)));
+    }
+    c->up = v3cross(c->right, c->fwd);
+    c->fov_deg = fov_deg > 1.0f && fov_deg < 170.0f ? fov_deg : 70.0f;
+    s->cam_override = 1;
+    vr_update_camera(s);
+    return 1;
+}
+
 VR_API int vr_set_option(vr_scene* s, const char* name, double value)
 {
     if (!s) {
@@ -747,6 +767,10 @@ VR_API int vr_set_option(vr_scene* s, const char* name, double value)
         s->opt_texture = opt_unit(value);
     } else if (!strcmp(name, "grass")) {
         s->opt_grass = opt_unit(value);
+    } else if (!strcmp(name, "grass_min_distance")) {
+        s->opt_grass_min = value > 0 && value < 1e7 ? (float)value : 0.0f;
+    } else if (!strcmp(name, "grass_max_distance")) {
+        s->opt_grass_max = value > 0 && value < 1e7 ? (float)value : 0.0f;
     } else if (!strcmp(name, "render_distance")) {
         s->opt_render_distance = value > 0 && value < 1e7 ? (float)value : 0.0f;
     } else if (!strcmp(name, "character")) {

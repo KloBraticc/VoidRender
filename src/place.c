@@ -186,6 +186,9 @@ void vr_place_free(vr_place* pl)
         free(pl->inst[i].source);
     }
     free(pl->inst);
+    free(pl->smooth_grid);
+    pl->smooth_grid = NULL;
+    pl->smooth_grid_len = 0;
     pl->inst = NULL;
     pl->count = pl->cap = 0;
 }

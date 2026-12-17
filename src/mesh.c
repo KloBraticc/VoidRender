@@ -300,20 +300,32 @@ static void part_shape(const vr_scene* s, const vr_inst* in, int* tpl, v3* dims,
     }
 }
 
-int vr_build_parts(vr_scene* s)
+void vr_parts_free(vr_scene* s)
 {
-    int i, n = 0;
-    vr_place* pl = &s->place;
+    int i;
     if (s->parts) {
         for (i = 0; i < s->nparts; i++) {
             free(s->parts[i].wp);
             free(s->parts[i].wn);
             free(s->parts[i].col);
             free(s->parts[i].fn);
+            if (s->parts[i].mesh) {
+                free(s->parts[i].mesh->idx);
+                free((void*)s->parts[i].mesh);
+            }
         }
         free(s->parts);
         s->parts = NULL;
     }
+    s->nparts = 0;
+    s->nterrain = 0;
+}
+
+int vr_build_parts(vr_scene* s)
+{
+    int i, n = 0;
+    vr_place* pl = &s->place;
+    vr_parts_free(s);
     free(s->order);
     free(s->order_key);
     s->order = NULL;
@@ -335,6 +347,18 @@ int vr_build_parts(vr_scene* s)
         rp->inst = i;
         rp->version = pl->inst[i].version + 1u;
         rp->tpl = -1;
+    }
+    n = s->nparts;
+    vr_terrain_build(s);
+    s->nterrain = s->nparts - n;
+    if (s->nterrain > 0) {
+        int* no = (int*)vr_realloc_array(s->order, (size_t)s->nparts, sizeof(int));
+        float* nk;
+        if (!no) return 0;
+        s->order = no;
+        nk = (float*)vr_realloc_array(s->order_key, (size_t)s->nparts, sizeof(float));
+        if (!nk) return 0;
+        s->order_key = nk;
     }
     return 1;
 }
@@ -366,7 +390,7 @@ static int gcmp(const void* a, const void* b)
 static int occluder_ok(const vr_scene* s, const vr_rpart* rp)
 {
     const vr_inst* in = &s->place.inst[rp->inst];
-    return !rp->hidden && in->transparency < 0.5f && rp->tpl >= 0;
+    return !rp->terrain && !rp->hidden && in->transparency < 0.5f && rp->tpl >= 0;
 }
 
 static void grid_build(const vr_scene* s, ogrid* g)
@@ -568,6 +592,7 @@ void vr_update_parts(vr_scene* s)
     static const ogrid* none = NULL;
     for (i = 0; i < s->nparts; i++) {
         vr_rpart* rp = &s->parts[i];
+        if (rp->terrain) continue;
         if (rp->version != s->place.inst[rp->inst].version || rp->tpl < 0) {
             if (rp->tpl >= 0) rp->dynamic = 1;
             else any_static = 1;
@@ -575,22 +600,22 @@ void vr_update_parts(vr_scene* s)
     }
     if (any_static) {
         for (i = 0; i < s->nparts; i++)
-            if (s->parts[i].tpl < 0) rebuild_part(s, &s->parts[i], none);
+            if (!s->parts[i].terrain && s->parts[i].tpl < 0) rebuild_part(s, &s->parts[i], none);
         grid_build(s, &grid);
         for (i = 0; i < s->nparts; i++) {
             vr_rpart* rp = &s->parts[i];
-            if (!rp->dynamic) rebuild_part(s, rp, &grid);
+            if (!rp->terrain && !rp->dynamic) rebuild_part(s, rp, &grid);
         }
         for (i = 0; i < s->nparts; i++) {
             vr_rpart* rp = &s->parts[i];
-            if (rp->dynamic && rp->version != s->place.inst[rp->inst].version) rebuild_part(s, rp, &grid);
+            if (!rp->terrain && rp->dynamic && rp->version != s->place.inst[rp->inst].version) rebuild_part(s, rp, &grid);
         }
         grid_free(&grid);
         return;
     }
     for (i = 0; i < s->nparts; i++) {
         vr_rpart* rp = &s->parts[i];
-        if (rp->version != s->place.inst[rp->inst].version) rebuild_part(s, rp, NULL);
+        if (!rp->terrain && rp->version != s->place.inst[rp->inst].version) rebuild_part(s, rp, NULL);
     }
 }
 
@@ -640,11 +665,11 @@ int vr_raycast(const vr_scene* s, v3 o, v3 d, float maxt, int mode, float* out_t
     for (i = 0; i < s->nparts; i++) {
         const vr_rpart* rp = &s->parts[i];
         const vr_mesh* m;
-        if (rp->hidden || rp->tpl < 0) continue;
+        if (rp->hidden || rp->tpl < 0 || rp->blades) continue;
         if (mode == 0 && (!s->place.inst[rp->inst].cancollide || rp->alpha < 0.2f)) continue;
         if (mode == 1 && rp->alpha < 0.6f) continue;
         if (!ray_aabb(o, inv, rp->bmin, rp->bmax, best)) continue;
-        m = &s->tpl[rp->tpl];
+        m = VR_PART_MESH(s, rp);
         for (t = 0; t < m->ntri; t++) {
             const int* id = &m->idx[t * 3];
             float tt;
