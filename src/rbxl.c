@@ -270,6 +270,9 @@ static int parse_prop(vr_place* pl, rd* r, rclass* classes, int nclasses, char**
                     in->weight = f;
                     in->has_weight = 1;
                 }
+                else if (!strcmp(prop, "SunAngularSize") && in->kind == VK_SKY) {
+                    if (f > 0.0f && f < 60.0f) pl->lighting.sun_size = f;
+                }
                 else if (in->kind == VK_LIGHTING || !strcmp(in->cls, "Atmosphere")) apply_lighting(pl, in, prop, 4, &f);
             }
         }
@@ -415,6 +418,7 @@ int vr_place_load(vr_place* pl, const unsigned char* data, size_t size)
     pl->lighting.fog_start = 0.0f;
     pl->lighting.fog_end = 100000.0f;
     pl->lighting.brightness = 2.0f;
+    pl->lighting.sun_size = 21.0f;
     pl->lighting.atmo_density = 0.3f;
     pl->lighting.atmo_color = v3make(199 / 255.0f, 170 / 255.0f, 107 / 255.0f);
     pl->lighting.atmo_decay = v3make(92 / 255.0f, 60 / 255.0f, 13 / 255.0f);

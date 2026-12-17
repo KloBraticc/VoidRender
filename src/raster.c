@@ -503,6 +503,28 @@ static int soup_reserve(v3** buf, size_t* cap, size_t need)
     return 1;
 }
 
+static int blade_tris(const vr_scene* s, const vr_rpart* rp)
+{
+    const vr_mesh* m = VR_PART_MESH(s, rp);
+    float d = v3len(v3sub(rp->center, s->cam.eye)), f = 1.0f, lod;
+    if (s->opt_grass_max <= 0.0f) return 0;
+    if (d > s->opt_grass_min) f = 1.0f - (d - s->opt_grass_min) / (s->opt_grass_max - s->opt_grass_min + 1e-3f);
+    lod = 32.0f / (d + 1.0f);
+    if (lod > 1.0f) lod = 1.0f;
+    if (lod < 0.08f) lod = 0.08f;
+    f *= lod;
+    if (f <= 0) return 0;
+    return ((int)((float)m->ntri * f + 0.5f)) & ~1;
+}
+
+#define BLADE_SHADOW_RANGE 80.0f
+
+static int blade_shadow_tris(const vr_scene* s, const vr_rpart* rp)
+{
+    if (v3len(v3sub(rp->center, s->cam.eye)) - rp->radius > BLADE_SHADOW_RANGE) return 0;
+    return blade_tris(s, rp) / 2;
+}
+
 static void emit_part(const rctx* R, vr_chunk* ch, const vr_rpart* rp)
 {
     const vr_scene* s = R->s;
@@ -512,16 +534,7 @@ static void emit_part(const rctx* R, vr_chunk* ch, const vr_rpart* rp)
     tbuf* dst = transparent ? &ch->tr : &ch->op;
     cvert* cv;
     int nv = m->nv;
-    if (rp->blades) {
-        float d = v3len(v3sub(rp->center, s->cam.eye)), f = 1.0f, lod;
-        if (d > s->opt_grass_min) f = 1.0f - (d - s->opt_grass_min) / (s->opt_grass_max - s->opt_grass_min + 1e-3f);
-        lod = 32.0f / (d + 1.0f);
-        if (lod > 1.0f) lod = 1.0f;
-        if (lod < 0.08f) lod = 0.08f;
-        f *= lod;
-        if (f < 0) f = 0;
-        ntri = ((int)((float)ntri * f + 0.5f)) & ~1;
-    }
+    if (rp->blades) ntri = blade_tris(s, rp);
     if (rp->blades) {
         if (ntri <= 0) return;
         nv = (ntri / 2) * 4;
@@ -1454,6 +1467,13 @@ static void prepare_shadows(rctx* R)
         vs = (vs ^ (unsigned)rp->inst) * 16777619u;
         vs = (vs ^ rp->version) * 16777619u;
     }
+    if (s->nterrain) {
+        unsigned gb[2];
+        memcpy(&gb[0], &s->opt_grass_min, 4);
+        memcpy(&gb[1], &s->opt_grass_max, 4);
+        vs = (vs ^ gb[0]) * 16777619u;
+        vs = (vs ^ gb[1]) * 16777619u;
+    }
     sig[0] = c->eye.x; sig[1] = c->eye.y; sig[2] = c->eye.z;
     sig[3] = c->fwd.x; sig[4] = c->fwd.y; sig[5] = c->fwd.z;
     if (!R->have_sl) {
@@ -1478,6 +1498,10 @@ static void prepare_shadows(rctx* R)
         far = dmax < 120.0f ? 120.0f : (dmax > 1500.0f ? 1500.0f : dmax);
         for (i = 0; i < s->nparts; i++) {
             const vr_rpart* rp = &s->parts[i];
+            if (rp->blades && !rp->hidden) {
+                n += (size_t)blade_shadow_tris(s, rp) * 3;
+                continue;
+            }
             if (rp->hidden || rp->tpl < 0 || rp->blades || rp->alpha < 0.99f || rp->material == 2048 || rp->radius > 1500.0f) continue;
             n += (size_t)VR_PART_MESH(s, rp)->ntri * 3;
         }
@@ -1487,6 +1511,18 @@ static void prepare_shadows(rctx* R)
                 const vr_rpart* rp = &s->parts[i];
                 const vr_mesh* m;
                 int k;
+                if (rp->blades && !rp->hidden) {
+                    int nb = blade_shadow_tris(s, rp);
+                    m = VR_PART_MESH(s, rp);
+                    for (k = 0; k < nb; k++) {
+                        v3 a = rp->wp[m->idx[k * 6]], b = rp->wp[m->idx[k * 6 + 1]], tip = rp->wp[m->idx[k * 6 + 5]];
+                        v3 mid = v3scale(v3add(a, b), 0.5f);
+                        R->soup[R->soup_n++] = v3add(mid, v3scale(v3sub(a, mid), 2.2f));
+                        R->soup[R->soup_n++] = v3add(mid, v3scale(v3sub(b, mid), 2.2f));
+                        R->soup[R->soup_n++] = tip;
+                    }
+                    continue;
+                }
                 if (rp->hidden || rp->tpl < 0 || rp->blades || rp->alpha < 0.99f || rp->material == 2048 || rp->radius > 1500.0f) continue;
                 m = VR_PART_MESH(s, rp);
                 for (k = 0; k < m->ntri * 3; k++) R->soup[R->soup_n++] = rp->wp[m->idx[k]];
@@ -1816,7 +1852,11 @@ static void stage_light(void* ctx, int index)
     int x1 = x0 + TILE - 1, y1 = y0 + TILE - 1;
     int x, y, i, lane, k, tsh_ok = 0;
     float th[TPX * 3];
-    float cos_in = 0.99993f, cos_out = 0.99985f;
+    float ssz = R->s->place.lighting.sun_size > 0.0f ? R->s->place.lighting.sun_size : 21.0f;
+    float sun_core = cosf(ssz * 0.075f * 0.0174533f), sun_edge = cosf(ssz * 0.1f * 0.0174533f);
+    float halo_k = 1.0f / (ssz * 0.16f * 0.0174533f), halo_end = ssz * 1.1f * 0.0174533f, cos_out = cosf(halo_end);
+    float warm = R->tsun.y < 0.35f ? (0.35f - R->tsun.y) / 0.35f : 0.0f;
+    float hr = R->sun.x * 0.6f + 0.55f, hg = R->sun.y * 0.55f + 0.42f - warm * 0.12f, hb = R->sun.z * 0.5f + 0.25f - warm * 0.2f;
     const float nk = 1.0f / 511.5f, ck = 1.0f / 255.0f;
     f4 zero = f4_set1(0.0f), one = f4_set1(1.0f), half = f4_set1(0.5f);
     f4 Lx = f4_set1(R->L.x), Ly = f4_set1(R->L.y), Lz = f4_set1(R->L.z);
@@ -1886,11 +1926,21 @@ static void stage_light(void* ctx, int index)
                     }
                     cs = dxa[lane] * R->tsun.x + dyl[lane] * R->tsun.y + dza[lane] * R->tsun.z;
                     if (cs > cos_out && R->tsun.y > -0.03f) {
-                        float kk = (cs - cos_out) / (cos_in - cos_out);
-                        if (kk > 1) kk = 1;
-                        o[0][lane] += (R->sun.x * 2.0f + 1.0f - o[0][lane]) * kk;
-                        o[1][lane] += (R->sun.y * 2.0f + 1.0f - o[1][lane]) * kk;
-                        o[2][lane] += (R->sun.z * 2.0f + 1.0f - o[2][lane]) * kk;
+                        float ang = sqrtf(fmaxf(2.0f * (1.0f - cs), 0.0f));
+                        float halo = (expf(-ang * halo_k) * 0.85f + expf(-ang * halo_k * 0.35f) * 0.12f) * (1.0f - smoothstepf(halo_end * 0.55f, halo_end, ang));
+                        float vis = R->tsun.y < 0.0f ? 1.0f + R->tsun.y / 0.03f : 1.0f;
+                        float kk;
+                        if (hb < 0) hb = 0;
+                        o[0][lane] += hr * halo * vis;
+                        o[1][lane] += hg * halo * vis;
+                        o[2][lane] += hb * halo * vis;
+                        if (cs > sun_edge) {
+                            kk = cs >= sun_core ? 1.0f : (cs - sun_edge) / (sun_core - sun_edge);
+                            kk *= vis;
+                            o[0][lane] += (R->sun.x * 1.6f + 1.25f - o[0][lane]) * kk;
+                            o[1][lane] += (R->sun.y * 1.6f + 1.15f - warm * 0.1f - o[1][lane]) * kk;
+                            o[2][lane] += (R->sun.z * 1.4f + 0.95f - warm * 0.25f - o[2][lane]) * kk;
+                        }
                     }
                 }
             }

@@ -74,6 +74,7 @@ typedef struct vr_lighting {
     float fog_start;
     float fog_end;
     float brightness;
+    float sun_size;
     int has_sky;
     int has_atmo;
     float atmo_density;
